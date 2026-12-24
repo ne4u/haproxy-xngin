@@ -392,7 +392,7 @@ class Stub:
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         wait_for(lambda: os.path.exists(self.sock), 10, "the agent to listen")
 
-    def stats(self, cond=lambda s: True, what="agent stats"):
+    def stats(self, cond=None, what="agent stats"):
         return read_stats(self.file, cond, what)
 
     def stop(self):
@@ -401,13 +401,19 @@ class Stub:
 
 
 def read_stats(path, cond, what):
-    def look():
+    """The agent's counters, as soon as cond holds. Without one, as they are now:
+    it writes them every 50 ms, so what is in the file may be older than the last
+    answer, and so may the next write, which can be under way."""
+    def look(cond):
         try:
             s = json.loads(path.read_text())
         except (OSError, ValueError):
             return None
         return s if cond(s) else None
-    return wait_for(look, 8, what)
+    if cond is None:
+        old = wait_for(lambda: look(lambda s: True), 8, what)
+        cond = lambda s: s["seq"] >= 2 + (old["seq"] if s["gen"] == old["gen"] else 0)
+    return wait_for(lambda: look(cond), 8, what)
 
 
 class Stack:
@@ -511,7 +517,7 @@ backend agents
     def logs(self):
         return self.log.read_text(errors="replace")
 
-    def stats(self, cond=lambda s: True, what="agent stats"):
+    def stats(self, cond=None, what="agent stats"):
         return read_stats(self.stats_file, cond, what)
 
     def metric(self, name, be="agents"):

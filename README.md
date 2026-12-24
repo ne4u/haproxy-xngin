@@ -268,6 +268,11 @@ HAProxy's Prometheus exporter has not been tried with them.
   forwarded unless `response-range` says so (it could fetch in pieces what it is
   denied), SSE and gRPC responses pass uninspected, and interim responses (103)
   lose their headers.
+- Two things differ from nginx-xngin under `response hold`. The agent sees the
+  client's `Range`, which nginx-xngin takes out before it asks. And it is asked
+  about responses without a body too (to HEAD, 204, 304), so that limits on
+  response codes and rules on response headers cover them; nginx-xngin lets them
+  pass. Each of them waits for the agent.
 - `res-body` in a verdict on a request replaces the server's response, which is
   read and dropped. No agent is asked about it then.
 - Under `request-body hold`, a gRPC call that streams requests stalls until the
