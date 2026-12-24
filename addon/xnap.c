@@ -136,11 +136,11 @@ void xnap_kv_kvl(struct xbuf *b, const char *name, const struct xbuf *kvl)
 	xbuf_put(b, kvl->p, kvl->n);
 }
 
-void xnap_frame_put(struct xbuf *b, uint8_t type, uint32_t flags,
-                    uint64_t sid, uint64_t fid, struct xstr payload)
+/* what goes ahead of <len> bytes of payload; returns its length */
+size_t xnap_frame_head(uint8_t *out, uint8_t type, uint32_t flags, uint64_t sid, uint64_t fid, size_t len)
 {
 	uint8_t hdr[XNAP_FRAME_HDR_MAX];
-	size_t n = 5;
+	size_t n = 5, at;
 
 	hdr[0] = type;
 	hdr[1] = flags >> 24;
@@ -149,12 +149,21 @@ void xnap_frame_put(struct xbuf *b, uint8_t type, uint32_t flags,
 	hdr[4] = flags;
 	n += varint_enc(hdr + n, sid);
 	n += varint_enc(hdr + n, fid);
+	at = varint_enc(out, n + len);
+	memcpy(out + at, hdr, n);
+	return at + n;
+}
+
+void xnap_frame_put(struct xbuf *b, uint8_t type, uint32_t flags,
+                    uint64_t sid, uint64_t fid, struct xstr payload)
+{
+	uint8_t head[XNAP_FRAME_HEAD_MAX];
+	size_t n = xnap_frame_head(head, type, flags, sid, fid, payload.n);
 
 	/* all or nothing: a part of a frame would desync the connection */
-	if (!xbuf_room(b, 10 + n + payload.n))
+	if (!xbuf_room(b, n + payload.n))
 		return;
-	xbuf_varint(b, n + payload.n);
-	xbuf_put(b, hdr, n);
+	xbuf_put(b, head, n);
 	xbuf_put(b, payload.p, payload.n);
 }
 

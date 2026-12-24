@@ -14,6 +14,7 @@
 #define XNAP_MIN_FRAME      1024    /* the least an agent may negotiate */
 #define XNAP_MAX_DEPTH      32      /* deepest KVL nesting accepted */
 #define XNAP_FRAME_HDR_MAX  25      /* type, flags, and two 10-byte varints */
+#define XNAP_FRAME_HEAD_MAX (10 + XNAP_FRAME_HDR_MAX) /* with the length ahead of them */
 
 enum {
 	XNAP_ENGINE_HELLO = 0x01, XNAP_AGENT_HELLO, XNAP_DISCON, XNAP_NOTIFY,
@@ -108,6 +109,7 @@ void xnap_kv_ip(struct xbuf *b, const char *name, const void *addr, int v6);
 void xnap_kv_kvl(struct xbuf *b, const char *name, const struct xbuf *kvl);
 void xnap_ent_str(struct xbuf *b, struct xstr name, struct xstr v);
 
+size_t xnap_frame_head(uint8_t *out, uint8_t type, uint32_t flags, uint64_t sid, uint64_t fid, size_t len);
 void xnap_frame_put(struct xbuf *b, uint8_t type, uint32_t flags,
                     uint64_t sid, uint64_t fid, struct xstr payload);
 int xnap_frame_get(const char *p, size_t n, size_t max,

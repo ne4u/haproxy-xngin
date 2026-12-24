@@ -282,3 +282,36 @@ def test_set_cookie_by_name(stack):
     assert got["b"] == [*was, "other=1"]
     assert got["c"] == []
     assert got["d"] == [*was[:4], "noequal"]
+
+
+PAGES = [30000, 200000, 3000000]
+
+
+def early_page(n):
+    return req({"action": "deny", "status": 451, "body_stream": 1}, stream_body_size=n, early=True)
+
+
+@pytest.mark.parametrize("n", PAGES)
+def test_page_during_an_upload(stack, n):
+    """a client that is still sending gets all of the page"""
+    s = stack(rules=early_page(n), flt=REQ)
+    for sent in (0, 64, 450000):
+        c = s.client()
+        opened(c, "/echo", 900000)
+        c.sock.sendall(pattern(sent))
+        r = c.recv()
+        assert (r.status, r.complete) == (451, True) and r.body == pattern(n), sent
+        c.close()
+
+
+@pytest.mark.parametrize("n", PAGES)
+def test_page_for_a_client_that_left(stack, n):
+    """during its upload: its stream ends then, not at "timeout client\""""
+    s = stack(rules=early_page(n), flt=REQ)
+    for i in range(40):
+        c = s.client()
+        opened(c, "/echo", 900000)
+        c.sock.sendall(pattern((64, 16384, 450000)[i % 3]))
+        time.sleep((0, 0.002, 0.01, 0.05)[i % 4])
+        c.close()
+    wait_for(lambda: "proto=tcpv4" not in s.cli("show sess all"), 4, "the streams to end")

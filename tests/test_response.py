@@ -8,7 +8,11 @@ import pytest
 from lab import pattern, sha, wait_for
 
 HOLD = "response hold timeout 3s response-body-max 8m"
-SIZES = [0, 1, 100, 16384, 65536 + 7, 300000, 5000000]
+# around what a buffer and a large one hold: a body moves on when it outgrows them
+SIZES = [0, 1, 100, 14900, 15000, 15100, 15200, 15300, 16384, 65536 + 7, 129700, 129800, 129900, 130000,
+         131072, 300000, 5000000]
+# the size of HAProxy's own buffers: none are large
+LARGE = ["", "tune.bufsize.large 16384"]
 
 
 def slow_verdict(ms, **verdict):
@@ -16,9 +20,10 @@ def slow_verdict(ms, **verdict):
                            "verdict": {"action": "allow", **verdict}}]}
 
 
+@pytest.mark.parametrize("large", LARGE)
 @pytest.mark.parametrize("kind", ["bytes", "chunked", "close"])
-def test_released_byte_identical(stack, kind):
-    s = stack(flt=HOLD)
+def test_released_byte_identical(stack, kind, large):
+    s = stack(flt=HOLD, glob=large)
     for n in SIZES:
         r = s.get(f"/{kind}/{n}")
         assert r.status == 200 and r.complete and r.body == pattern(n), (n, len(r.body))
@@ -88,9 +93,22 @@ def test_header_edits_on_release(stack):
     assert r.body == pattern(200000) and r.get("x-up") == "2" and r.get("etag") is None
 
 
-def test_trailers_survive(stack):
-    s = stack(flt=HOLD)
-    for n in (0, 9, 400000):
+@pytest.mark.parametrize("large", LARGE)
+def test_large_header_edits(stack, large):
+    """a body that fills the buffer makes room for the agent's headers"""
+    s = stack(flt=HOLD, glob=large, rules={"res_default": {
+        "action": "allow", "res_hdr_set": {"X-Big": "b" * 9000, "X-Two": "2"}}})
+    for kind in ("bytes", "chunked", "close"):
+        for n in (10, 9000, 14000, 15000, 15200, 40000, 129800, 200000):
+            r = s.get(f"/{kind}/{n}")
+            assert r.status == 200 and r.complete and r.body == pattern(n), (kind, n)
+            assert (r.get("x-big"), r.get("x-two")) == ("b" * 9000, "2")
+
+
+@pytest.mark.parametrize("large", LARGE)
+def test_trailers_survive(stack, large):
+    s = stack(flt=HOLD, glob=large)
+    for n in (0, 9, 15000, 15200, 129800, 400000):
         r = s.get(f"/trailers/{n}")
         assert r.complete and r.body == pattern(n) and r.trailers == [("x-sum", "42")], n
 
@@ -208,6 +226,29 @@ def test_early_verdict(stack, action, status):
         s.up.gate.set()
         r = c.recv()
         assert r.status == 200 and r.complete and r.body == pattern(600000)
+
+
+def test_released_midway(stack):
+    """over the limit with a part held, and the server silent at that point"""
+    s = stack(flt="response hold response-body-max 50000")
+    for n in (110000, 200000, 600000):
+        s.up.gate.clear()
+        c = s.client()
+        c.send(f"/gated/{n}")
+        assert c.more()
+        s.up.gate.set()
+        r = c.recv()
+        assert r.status == 200 and r.complete and r.body == pattern(n), n
+        c.close()
+
+
+@pytest.mark.parametrize("large", LARGE)
+def test_held_behind_an_interim_response(stack, large):
+    s = stack(flt=HOLD, glob=large)
+    c = s.client()
+    for n in (9, 15200, 40000, 129800, 300000):
+        r = c.get(f"/hints/{n}")
+        assert r.status == 200 and r.complete and r.body == pattern(n), n
 
 
 def test_early_rewrite_waits_for_the_original(stack):

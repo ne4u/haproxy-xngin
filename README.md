@@ -27,6 +27,7 @@ scripts/build-agents.sh                         # nginx-xngin's agents
 scripts/build-policy-agent.sh                   # from ../corex-plat, read only
 scripts/build-nginx.sh <nginx-x.y.z.tar.gz>     # nginx with its module
 scripts/build.sh stock                          # HAProxy without patches/
+scripts/bench.sh <nginx-x.y.z.tar.gz>           # both under load, about 5 minutes
 ```
 
 To add it to a build of your own: apply `patches/`, copy `addon/` to `xngin/`
@@ -199,8 +200,11 @@ HAProxy's Prometheus exporter has not been tried with them.
   after the end of the request, is ignored.
 - A retry, a chain or an asynchronous agent sees the client's own JA4H, not that
   of the edited request.
-- Held bodies are stored outside HAProxy's buffers, so they may be larger than
-  `tune.bufsize`; each one can take its `-max` of memory.
+- Held bodies may be larger than HAProxy's buffers; each one can take its `-max`
+  of memory. One that does not fit in `tune.bufsize` gets a large buffer, and
+  only one that does not fit there either is stored elsewhere, which costs more
+  CPU time. A filter that holds bodies sets `tune.bufsize.large` to 128 KiB if
+  the configuration does not set it.
 - A server that dies while its response is held gives 502, one that goes silent
   504. Nothing of the held part is sent.
 - **An agent that announces a streamed body and does not deliver it** never

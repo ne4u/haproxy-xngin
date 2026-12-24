@@ -12,6 +12,7 @@
 #include <haproxy/applet.h>
 #include <haproxy/backend.h>
 #include <haproxy/clock.h>
+#include <haproxy/dynbuf.h>
 #include <haproxy/frontend.h>
 #include <haproxy/global.h>
 #include <haproxy/log.h>
@@ -109,15 +110,27 @@ static void conn_fail_streams(struct xngin_conn *c)
 static void conn_put(struct xngin_conn *c, uint8_t type, uint32_t flags,
                      uint64_t sid, uint64_t fid, struct xstr payload)
 {
-	/* reclaim the sent part once it is worth the copy */
-	if (c->out_pos && c->out_pos >= c->out.n / 2) {
-		memmove(c->out.p, c->out.p + c->out_pos, c->out.n - c->out_pos);
-		c->out.n -= c->out_pos;
-		c->out_pos = 0;
+	uint8_t head[XNAP_FRAME_HEAD_MAX];
+	size_t n = xnap_frame_head(head, type, flags, sid, fid, payload.n);
+	/* with nothing queued ahead of it, a frame goes where the applet would put it */
+	struct buffer *buf = c->out.n ? NULL : applet_get_outbuf(c->appctx);
+
+	if (buf && b_room(buf) >= n + payload.n) {
+		b_putblk(buf, (const char *)head, n);
+		if (payload.n)
+			b_putblk(buf, payload.p, payload.n);
 	}
-	xnap_frame_put(&c->out, type, flags, sid, fid, payload);
-	if (c->out.err)
-		c->broken = 1;
+	else {
+		/* reclaim the sent part when its room is needed and worth the copy */
+		if (c->out.size - c->out.n < n + payload.n && c->out_pos && c->out_pos >= c->out.n / 2) {
+			memmove(c->out.p, c->out.p + c->out_pos, c->out.n - c->out_pos);
+			c->out.n -= c->out_pos;
+			c->out_pos = 0;
+		}
+		xnap_frame_put(&c->out, type, flags, sid, fid, payload);
+		if (c->out.err)
+			c->broken = 1;
+	}
 	appctx_wakeup(c->appctx);
 }
 
@@ -319,7 +332,7 @@ static void conn_parse(struct xngin_conn *c)
 static void xngin_applet_fct(struct appctx *appctx)
 {
 	struct xngin_conn *c = appctx->svcctx;
-	struct buffer *buf;
+	struct buffer *buf, large = BUF_NULL;
 	size_t n;
 
 	if (applet_fl_test(appctx, APPCTX_FL_EOS | APPCTX_FL_ERROR)) {
@@ -364,6 +377,11 @@ static void xngin_applet_fct(struct appctx *appctx)
 	if (!c->broken && n) {
 		buf = applet_get_outbuf(appctx);
 		if (buf) {
+			/* a long queue goes out in larger steps, when there are large buffers */
+			if (n > b_size(buf) && !b_data(buf) && global.tune.bufsize_large && b_alloc_large(&large)) {
+				b_free(buf);
+				*buf = large;
+			}
 			n = MIN(n, b_room(buf));
 			c->out_pos += b_putblk(buf, c->out.p + c->out_pos, n);
 			if (c->out_pos == c->out.n)
@@ -440,13 +458,25 @@ static void xngin_applet_destroy(struct appctx *appctx)
 	free(c);
 }
 
+/* the default, but for a large buffer, which goes as it is */
+static size_t xngin_rcv_buf(struct appctx *appctx, struct buffer *buf, size_t count, unsigned int flags)
+{
+	struct buffer tmp = *buf;
+
+	if (!b_is_large(&appctx->outbuf) || b_data(buf))
+		return appctx_raw_rcv_buf(appctx, buf, count, flags);
+	*buf = appctx->outbuf;
+	appctx->outbuf = tmp;
+	return b_data(buf);
+}
+
 static struct applet xngin_applet = {
 	.obj_type = OBJ_TYPE_APPLET,
 	.flags = APPLET_FL_NEW_API,
 	.name = "<XNGIN>",
 	.fct = xngin_applet_fct,
 	.init = xngin_applet_init,
-	.rcv_buf = appctx_raw_rcv_buf,
+	.rcv_buf = xngin_rcv_buf,
 	.snd_buf = appctx_raw_snd_buf,
 	.release = xngin_applet_release,
 	.destroy = xngin_applet_destroy,

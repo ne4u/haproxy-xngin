@@ -33,12 +33,17 @@ def opened(c, uri, n, headers=""):
     c.sock.sendall(f"POST {uri} HTTP/1.1\r\nHost: test.example\r\n{headers}Content-Length: {n}\r\n\r\n".encode())
 
 
-SIZES = [1, 100, 15000, 16383, 16384, 16385, 40000, 65536, 700001, 3000000]
+# around what a buffer and a large one hold: a body moves on when it outgrows them
+SIZES = [1, 100, 14900, 15000, 15100, 15200, 15300, 16383, 16384, 16385, 40000, 65536, 129700, 129800,
+         129900, 130000, 131072, 700001, 3000000]
+# the size of HAProxy's own buffers: none are large
+LARGE = ["", "tune.bufsize.large 16384"]
 
 
+@pytest.mark.parametrize("large", LARGE)
 @pytest.mark.parametrize("chunked", [False, True])
-def test_every_byte_reaches_both(stack, chunked):
-    s = stack(flt=HOLD)
+def test_every_byte_reaches_both(stack, chunked, large):
+    s = stack(flt=HOLD, glob=large)
     c = s.client()
     for i, n in enumerate(([0] if chunked else []) + SIZES):
         data = pattern(n)
@@ -51,6 +56,18 @@ def test_every_byte_reaches_both(stack, chunked):
         kv = dict(st["last_request"])
         assert "body-truncated" not in kv and kv.get("body-len") == (None if chunked else n)
     assert st["body_trunc"] == 0
+
+
+@pytest.mark.parametrize("large", LARGE)
+def test_large_header_edits(stack, large):
+    """a body that fills the buffer makes room for the agent's headers"""
+    s = stack(flt=HOLD, glob=large, rules={"default": {
+        "action": "allow", "hdr_set": {"X-Big": "b" * 9000, "X-Two": "2"}}})
+    c = s.client()
+    for n in (10, 9000, 14000, 15000, 15200, 40000, 129800, 200000):
+        for chunked in (False, True):
+            r = post(c, "/echo", pattern(n), chunked)
+            assert (r.status, json.loads(r.body)["sha"]) == (200, sha(pattern(n))), (n, chunked)
 
 
 def test_deny_by_body(stack):

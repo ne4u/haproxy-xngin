@@ -5,12 +5,15 @@
 #include <haproxy/api.h>
 #include <haproxy/errors.h>
 #include <haproxy/filters.h>
+#include <haproxy/global.h>
 #include <haproxy/log.h>
 #include <haproxy/proxy.h>
 #include <haproxy/sample.h>
 #include <haproxy/tools.h>
 
 #include "xngin.h"
+
+#define LARGE_BUFFER    131072  /* for held bodies, unless "tune.bufsize.large" says */
 
 static void free_conf(struct xngin_conf *conf)
 {
@@ -431,6 +434,9 @@ static int xngin_parse(char **args, int *cur_arg, struct proxy *px, struct flt_c
 	}
 	if (!finish(conf, cache_size, err))
 		goto fail;
+	/* only bodies that are held, and what goes to the agents, ever use them */
+	if ((conf->req_hold || conf->res_hold) && !global.tune.bufsize_large && global.tune.bufsize < LARGE_BUFFER)
+		global.tune.bufsize_large = LARGE_BUFFER;
 
 	*cur_arg = i;
 	fconf->id = xngin_id;

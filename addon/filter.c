@@ -5,13 +5,14 @@
  * With several agents, each is asked once the one before has allowed the
  * request, and is shown what that one made of it.
  *
- * A request body, when held, is moved out of the channel into our own memory
- * while it arrives and goes to the agent as it does. After an "allow" it is
- * put back, at once as far as it fits and the rest from http_payload.
+ * A request body, when held, goes to the agent as it arrives. It stays in the
+ * channel; only one that does not fit there is moved into our own memory, and
+ * put back after an "allow", at once as far as it fits and the rest from
+ * http_payload.
  *
  * Response: the wait happens in the http_headers callback. Until it returns,
  * HAProxy has marked no byte of the response for sending, so the body can be
- * moved out in the same way, whatever its size, and the client gets nothing
+ * held in the same way, whatever its size, and the client gets nothing
  * before the verdict. It is put back from http_payload too.
  *
  * A tap only copies a response to the agent while it passes.
@@ -55,15 +56,17 @@ enum hold {
 	HOLD_REPLAY,    /* released: putting the stored body back */
 };
 
-/* the body of one message, taken out of its channel */
+/* the body of one message, held in its channel or taken out of it */
 struct body {
 	enum hold hold;
 	int eom;                        /* the end of the message was seen */
 	int cut;                        /* the agent gets a prefix only */
 	int last_sent;                  /* BODY LAST was sent */
 	int eos;                        /* see hide_close() */
+	int stored;                     /* it is in <data>, and nothing of it in the channel */
+	size_t len;                     /* bytes held, wherever they are */
 	struct xbuf data;
-	size_t sent;                    /* part of <data> the agent has */
+	size_t sent;                    /* part of <len> the agent has */
 	size_t pos;                     /* part of <data> put back */
 	size_t ahead;                   /* put back, not yet seen by http_payload */
 	struct xbuf trailers;           /* as KV entries */
@@ -454,6 +457,17 @@ static int send_page(struct xngin_ctx *ctx, struct stream *s)
 	struct htx *htx;
 	int room;
 
+	/* A client that left in the middle of its upload: the error stays pending
+	 * until the upload is read, which nobody does any more. What is in the
+	 * channel would wait for "timeout client".
+	 */
+	if (sc_ep_test(s->scf, SE_FL_ERROR | SE_FL_ERR_PENDING)) {
+		if (b_size(&res->buf))
+			channel_htx_erase(res, htxbuf(&res->buf));
+		channel_auto_close(res);
+		xbuf_free(page);
+		return 1;
+	}
 	if (s->scf->flags & (SC_FL_ERROR | SC_FL_SHUT_DONE)) {
 		xbuf_free(page);
 		return 1;
@@ -588,13 +602,6 @@ static int stream_due(const struct xngin_step *st, struct xngin_xstream *xs, str
 		chn->analyse_exp = tick_add(now_ms, st->timeout);
 	}
 	return !tick_is_expired(chn->analyse_exp, now_ms);
-}
-
-/* from here on nobody wants what is left of the original body */
-static void discard(struct body *b)
-{
-	b->hold = HOLD_DISCARD;
-	b->data.n = b->trailers.n = 0;
 }
 
 /************************** NOTIFY **************************/
@@ -1014,13 +1021,16 @@ static struct htx_blk *eoh_blk(const struct htx *htx)
 	return blk;
 }
 
-/* moves the body received so far out of the channel */
-static int collect(struct body *b, struct channel *chn)
+/* Moves the body received so far out of the channel. Returns 0 when out of memory. */
+static int store(struct body *b, struct channel *chn)
 {
 	struct htx *htx = htx_from_buf(&chn->buf);
 	struct htx_blk *blk = eoh_blk(htx);
 	int ret = 1;
 
+	/* a body that comes here is a large one: spare it the small steps */
+	if (b->hold != HOLD_DISCARD && !b->data.size)
+		xbuf_room(&b->data, 65536);
 	if (blk) {
 		if (blk->flags & HTX_BLK_FL_EOM) {
 			b->eom = 1;
@@ -1033,24 +1043,106 @@ static int collect(struct body *b, struct channel *chn)
 		}
 	}
 	htx_to_buf(htx, &chn->buf);
+	b->stored = 1;
+	b->len = b->data.n;
 	return ret;
+}
+
+/* Gives a held body a large buffer to stay in, when there are any
+ * ("tune.bufsize.large"). HAProxy puts nothing more into one after something was
+ * sent from the channel, so not behind an interim response.
+ */
+static int enlarge(struct channel *chn)
+{
+	struct buffer large = BUF_NULL;
+
+	if (!global.tune.bufsize_large || b_is_large(&chn->buf) ||
+	    co_data(chn) || (chn->flags & CF_WROTE_DATA) || !htx_move_to_large_buffer(&large, &chn->buf))
+		return 0;
+	b_free(&chn->buf);
+	offer_buffers(chn_strm(chn), 1);
+	chn->buf = large;
+	sc_have_room(chn_prod(chn));
+	return 1;
+}
+
+/* Looks at what was received so far. It can stay where it is until the channel
+ * has no room for the rest.
+ */
+static int collect(struct body *b, struct channel *chn)
+{
+	const struct htx *htx = htxbuf(&chn->buf);
+	const struct htx_blk *blk = htx_get_tail_blk(htx);
+	int ended = blk && (blk->flags & HTX_BLK_FL_EOM);
+
+	if (b->stored || b->hold != HOLD_WAIT)
+		return store(b, chn);
+	if (!ended && (channel_htx_full(chn, htx, global.tune.maxrewrite) || sc_waiting_room(chn_prod(chn))) &&
+	    !enlarge(chn))
+		return store(b, chn);
+	if (ended)
+		b->eom = 1;
+	b->len = 0;
+	htx = htxbuf(&chn->buf);
+	for (blk = eoh_blk(htx); blk; blk = htx_get_next_blk(htx, blk))
+		if (htx_get_blk_type(blk) == HTX_BLK_DATA)
+			b->len += htx_get_blksz(blk);
+	return 1;
+}
+
+/* makes room in the head for <n> bytes of headers, which a body may be taking */
+static int make_room(struct body *b, struct channel *chn, size_t n)
+{
+	if (!n || b->hold != HOLD_WAIT || b->stored ||
+	    htx_free_data_space(htxbuf(&chn->buf)) >= 2 * n + global.tune.maxrewrite)
+		return 1;
+	return store(b, chn);
+}
+
+/* from here on nobody wants what is left of the original body */
+static void discard(struct body *b, struct channel *chn)
+{
+	b->hold = HOLD_DISCARD;
+	b->data.n = b->trailers.n = 0;
+	store(b, chn);
+}
+
+/* what the agent gets next, at most <max> bytes of it */
+static struct xstr next_piece(const struct body *b, const struct channel *chn, size_t max)
+{
+	const struct htx *htx = htxbuf(&chn->buf);
+	const struct htx_blk *blk;
+	size_t skip = b->sent;
+	struct ist v;
+
+	if (b->stored)
+		return xstr2(b->data.p + skip, MIN(max, b->data.n - skip));
+	for (blk = eoh_blk(htx); blk; blk = htx_get_next_blk(htx, blk)) {
+		if (htx_get_blk_type(blk) != HTX_BLK_DATA)
+			continue;
+		v = htx_get_blk_value(htx, blk);
+		if (skip < v.len)
+			return xstr2(v.ptr + skip, MIN(max, v.len - skip));
+		skip -= v.len;
+	}
+	return xstr2(NULL, 0);
 }
 
 /* sends the agent the part of the body it does not have yet; of one that is
  * cut, <limit> bytes in all
  */
-static void send_body(struct xngin_xstream *xs, struct body *b, size_t limit)
+static void send_body(struct xngin_xstream *xs, struct body *b, const struct channel *chn, size_t limit)
 {
 	uint32_t last = b->cut ? XNAP_F_LAST | XNAP_F_TRUNCATED : b->eom ? XNAP_F_LAST : 0;
-	size_t max = xngin_xs_max_payload(xs), end = b->cut ? limit : b->data.n, n;
+	size_t max = xngin_xs_max_payload(xs), end = b->cut ? limit : b->len;
+	struct xstr v;
 
 	while (!b->last_sent && (b->sent < end || last)) {
-		n = MIN(max, end - b->sent);
-		b->last_sent = last && b->sent + n == end;
-		if (!xngin_xs_send(xs, XNAP_BODY, b->last_sent ? last : 0,
-		                   xstr2(b->data.p + b->sent, n)))
+		v = next_piece(b, chn, MIN(max, end - b->sent));
+		b->last_sent = last && b->sent + v.n == end;
+		if (!xngin_xs_send(xs, XNAP_BODY, b->last_sent ? last : 0, v))
 			return;
-		b->sent += n;
+		b->sent += v.n;
 	}
 }
 
@@ -1190,7 +1282,7 @@ static int request_verdict(const struct xngin_conf *conf, const struct xngin_ste
 	if (v->action == XNAP_ACT_ALLOW && (v->req_body.p || v->body_stream)) {
 		if (body->hold != HOLD_NONE) {
 			if (body->hold != HOLD_DISCARD)
-				discard(body);
+				discard(body, chn);
 		}
 		else if (v->body_stream) {
 			set_var_txt(s, "error", "repl");
@@ -1202,7 +1294,7 @@ static int request_verdict(const struct xngin_conf *conf, const struct xngin_ste
 	}
 	if (v->body_stream && v->action == XNAP_ACT_DENY) {
 		if (body->hold != HOLD_NONE)
-			discard(body);
+			discard(body, chn);
 		v->body = xstr2(page->p, page->n);
 	}
 	if (ctx->req.state == XS_STREAM) {
@@ -1231,6 +1323,8 @@ static int request_verdict(const struct xngin_conf *conf, const struct xngin_ste
 	if (v->action != XNAP_ACT_ALLOW)
 		return reply_verdict(ctx, s, v);
 
+	if (!make_room(body, chn, v->hdr_set.n + v->req_uri.n + v->req_args.n))
+		return reply_status(s, 500);
 	if (!edit_headers(htx, v->hdr_set, v->hdr_unset, EDIT_REQ) || !edit_target(conf, htx, v)) {
 		send_log(conf->px, LOG_ERR, "xngin: request head does not fit after the agent's edits, answering 500\n");
 		return reply_status(s, 500);
@@ -1242,6 +1336,7 @@ static int request_verdict(const struct xngin_conf *conf, const struct xngin_ste
 		xbuf_put(&body->data, v->req_body.p, v->req_body.n);
 		if (body->data.err || !set_length(&s->txn.http->req, htx, body->data.n, 1))
 			return reply_status(s, 500);
+		body->len = body->data.n;
 		body->hold = HOLD_WAIT;         /* it is what the next agent sees */
 		body->cut = 0;
 		ctx->replaced = 1;
@@ -1365,7 +1460,7 @@ static int async_step(const struct xngin_conf *conf, const struct xngin_step *st
 		GRP_INC(st->grp, async);
 		xngin_xs_send(&ctx->bg, XNAP_NOTIFY, XNAP_F_ASYNC | (held ? XNAP_F_HAS_BODY : 0), xstr2(b.p, b.n));
 		if (held)
-			send_body(&ctx->bg, body, conf->req_max);
+			send_body(&ctx->bg, body, chn, conf->req_max);
 		if (!xngin_xs_expire(&ctx->bg, st->timeout))
 			xngin_xs_close(&ctx->bg);
 	}
@@ -1419,7 +1514,7 @@ static int sync_step(const struct xngin_conf *conf, const struct xngin_step *st,
 	case XS_OPEN:
 		if (body->hold != HOLD_WAIT)
 			break;
-		send_body(xs, body, conf->req_max);
+		send_body(xs, body, chn, conf->req_max);
 		if (body->last_sent && !tick_isset(chn->analyse_exp))
 			chn->analyse_exp = tick_add(now_ms, st->timeout);
 		break;
@@ -1527,7 +1622,7 @@ static int request_step(const struct xngin_conf *conf, struct xngin_ctx *ctx, st
 		status = client_failed(body, s, chn);
 		if (status)
 			return reply_status(s, status);
-		if (body->data.n > conf->req_max && !ctx->replaced &&
+		if (body->len > conf->req_max && !ctx->replaced &&
 		    (ctx->drain || (ctx->req.state != XS_VERDICT && ctx->req.state != XS_STREAM))) {
 			if (!conf->req_pass)
 				return reply_status(s, 413);
@@ -1551,7 +1646,7 @@ static int request_step(const struct xngin_conf *conf, struct xngin_ctx *ctx, st
 	return DO_PASS;
 }
 
-/* Lets the request go. The body goes back at once as far as it fits, so that
+/* Lets the request go. A stored body goes back at once as far as it fits, so that
  * the rules that follow see what they would see without us.
  */
 static void release_request(struct xngin_ctx *ctx, struct stream *s, struct filter *f,
@@ -1564,8 +1659,9 @@ static void release_request(struct xngin_ctx *ctx, struct stream *s, struct filt
 	if (ctx->continued)
 		remove_header(htx, ist("expect"));
 	before = htx->data;
-	b->hold = HOLD_REPLAY;
-	refill(b, htx);
+	b->hold = b->stored ? HOLD_REPLAY : HOLD_NONE;
+	if (b->stored)
+		refill(b, htx);
 	if (b->hold == HOLD_REPLAY) {
 		b->ahead = htx->data - before;
 		register_data_filter(s, chn, f);
@@ -1618,11 +1714,11 @@ static int release(struct xngin_ctx *ctx, struct stream *s, struct filter *f, st
 
 	if (ctx->res_body.eom && !(s->txn.http->rsp.flags & HTTP_MSGF_XFER_LEN)) {
 		/* it was delimited by the server's close, which is behind us */
-		if (!set_length(&s->txn.http->rsp, htxbuf(&chn->buf), ctx->res_body.data.n, 0))
+		if (!set_length(&s->txn.http->rsp, htxbuf(&chn->buf), ctx->res_body.len, 0))
 			return reply_status(s, 500);
 	}
 	ctx->res_body.hold = HOLD_REPLAY;
-	if (!ctx->res_body.data.n && !ctx->res_body.trailers.n) {
+	if (!ctx->res_body.stored || (!ctx->res_body.data.n && !ctx->res_body.trailers.n)) {
 		if (ctx->res_body.eom) {
 			htx = htx_from_buf(&chn->buf);
 			htx_set_eom(htx);
@@ -1642,9 +1738,12 @@ static int release(struct xngin_ctx *ctx, struct stream *s, struct filter *f, st
 static int release_replaced(struct xngin_ctx *ctx, struct stream *s, struct filter *f,
                             struct channel *chn, struct xstr body, const struct xnap_verdict *v)
 {
-	struct htx *htx = htxbuf(&chn->buf);
+	struct htx *htx;
 	size_t i;
 
+	if (ctx->res_body.hold != HOLD_DISCARD)
+		discard(&ctx->res_body, chn);
+	htx = htxbuf(&chn->buf);
 	for (i = 0; i < sizeof(entity_hdrs) / sizeof(entity_hdrs[0]); i++)
 		remove_header(htx, ist(entity_hdrs[i]));
 	if (s->txn.http->status == 206) {
@@ -1659,6 +1758,7 @@ static int release_replaced(struct xngin_ctx *ctx, struct stream *s, struct filt
 	ctx->res_body.trailers.n = 0;
 	ctx->res_body.data.n = ctx->res_body.pos = 0;
 	xbuf_put(&ctx->res_body.data, body.p, body.n);
+	ctx->res_body.len = body.n;
 	if (ctx->res_body.data.err)
 		return reply_status(s, 500);
 	return release(ctx, s, f, chn);
@@ -1693,7 +1793,7 @@ static int response_verdict(const struct xngin_conf *conf, struct xngin_ctx *ctx
 
 	if (ctx->res.state == XS_STREAM) {
 		if (!nobody && body->hold != HOLD_DISCARD)
-			discard(body);
+			discard(body, chn);
 		if (stream_due(&conf->res, &ctx->res, chn))
 			return DO_WAIT;
 		GRP_INC(conf->res.grp, timeouts);
@@ -1704,13 +1804,14 @@ static int response_verdict(const struct xngin_conf *conf, struct xngin_ctx *ctx
 	if (replace) {
 		if (!body->eom) {
 			if (body->hold != HOLD_DISCARD)
-				discard(body);
+				discard(body, chn);
 			chn->analyse_exp = TICK_ETERNITY;
 			return DO_WAIT;
 		}
 		return release_replaced(ctx, s, f, chn, v.res_body, &v);
 	}
-	if (!edit_headers(htxbuf(&chn->buf), v.res_hdr_set, v.res_hdr_unset, EDIT_RES))
+	if (!make_room(body, chn, v.res_hdr_set.n) ||
+	    !edit_headers(htxbuf(&chn->buf), v.res_hdr_set, v.res_hdr_unset, EDIT_RES))
 		return reply_status(s, 500);
 	return release(ctx, s, f, chn);
 }
@@ -1971,12 +2072,12 @@ static int response_step(const struct xngin_conf *conf, struct xngin_ctx *ctx, s
 	if (status && ctx->res.committed != XNAP_ACT_DENY)
 		return reply_status(s, ctx->res.committed ? 503 : status);
 	if (ctx->res_body.hold == HOLD_WAIT && !ctx->res.committed &&
-	    ctx->res_body.data.n > conf->res_max)
+	    ctx->res_body.len > conf->res_max)
 		return oversize(conf, ctx, s, f, chn);
 
  again:
 	if (ctx->res.state == XS_CONN && xngin_xs_ready(&ctx->res)) {
-		int empty = ctx->res_body.eom && !ctx->res_body.data.n;
+		int empty = ctx->res_body.eom && !ctx->res_body.len;
 
 		if (!xngin_xs_can(&ctx->res, XNAP_CAP_RESP))
 			return release(ctx, s, f, chn);  /* it wants no responses */
@@ -1996,7 +2097,7 @@ static int response_step(const struct xngin_conf *conf, struct xngin_ctx *ctx, s
 
 	switch (ctx->res.state) {
 	case XS_OPEN:
-		send_body(&ctx->res, &ctx->res_body, 0);
+		send_body(&ctx->res, &ctx->res_body, chn, 0);
 		if (ctx->res_body.last_sent && !tick_isset(chn->analyse_exp))
 			chn->analyse_exp = tick_add(now_ms, st->timeout);
 		break;
