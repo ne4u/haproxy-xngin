@@ -1,11 +1,13 @@
 """Held request bodies: nothing goes upstream before the agent saw them."""
 import gzip
 import json
+import os
 import re
 import socket
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -191,6 +193,33 @@ def test_slow_upload_is_not_a_slow_agent(stack):
         c.sock.sendall(data[i:i + 5000])
     r = c.recv()
     assert r.status == 200 and json.loads(r.body)["sha"] == sha(data)
+
+
+def test_quick_start_then_silence(stack):
+    """what came quickly waits for more of itself, but not for long, and that
+    does not count as the agent's time"""
+    s = stack(flt="request-body hold timeout 300ms fail close")
+    data = pattern(40000)
+    for i, n in enumerate((8300, 12000, 16000, 30000)):
+        c = s.client()
+        opened(c, "/echo", 40000)
+        c.sock.sendall(data[:n])
+        t0 = time.monotonic()
+        s.stats(lambda st: st["notifies"] == i + 1 and st["body_bytes"] == 40000 * i + n)
+        assert time.monotonic() - t0 < 1
+        time.sleep(0.5)
+        c.sock.sendall(data[n:])
+        r = c.recv()
+        assert r.status == 200 and json.loads(r.body)["sha"] == sha(data), n
+
+
+def test_silent_agent_gets_its_time_after_a_burst(stack):
+    s = stack(flt="request-body hold request-body-max 1m timeout 400ms fail close",
+              rules={"rules": [{"match": {}, "behavior": {"drop": True}}]})
+    for n in (9000, 40000, 200000):
+        r = post(s.client(), "/echo", pattern(n))
+        assert r.status == 503 and 0.35 < r.t_first < 2, (n, r.status, r.t_first)
+    assert s.up.heads == 0
 
 
 def test_client_goes_silent_or_away(stack):
@@ -464,3 +493,98 @@ def test_two_filters_cannot_both_hold(stack):
     s = stack(flt=HOLD, back="filter xngin agent agents response hold")
     r = post(s.client(), "/echo", pattern(300000))
     assert r.status == 200 and json.loads(r.body)["sha"] == sha(pattern(300000))
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_large_buffers_and_a_slow_upstream(stack, chunked):
+    """what was held leaves in one piece that the server takes only bit by bit,
+    while the rest of the upload is put behind it"""
+    s = stack(flt=HOLD, glob="tune.sndbuf.server 16384",
+              rules={"rules": [{"match": {}, "verdict": {"action": "allow"},
+                                "behavior": {"early": "body", "delay_ms": 100}}]})
+    for i, n in enumerate((140000, 400000, 3900000)):
+        s.up.gate.clear()
+        c, data = s.client(), pattern(n)
+        framing = "Transfer-Encoding: chunked" if chunked else f"Content-Length: {n}"
+        out = chunk(data, 70000) if chunked else data
+        c.sock.sendall(f"POST /later-echo HTTP/1.1\r\nHost: a\r\n{framing}\r\n\r\n".encode() + out[:125000])
+        wait_for(lambda: s.up.heads == i + 1, 5, "the held part upstream")
+        t = threading.Thread(target=lambda: c.sock.sendall(out[125000:]))
+        t.start()
+        time.sleep(0.1)
+        s.up.gate.set()
+        t.join()
+        c.t0 = time.monotonic()
+        r = c.recv()
+        assert r.status == 404 and s.up.last_body == data, n
+        c.close()
+
+
+def test_health_check_with_a_large_answer(stack):
+    """HAProxy's own requests come without a stream"""
+    s = stack(flt=HOLD, back="option httpchk GET /bytes/300000\n    http-check expect rstring .\n"
+              "    default-server check inter 50ms")
+    for n in (9, 70000):
+        time.sleep(0.3)
+        r = post(s.client(), "/echo", pattern(n))
+        assert r.status == 200 and json.loads(r.body)["sha"] == sha(pattern(n))
+    assert s.up.heads > 4 and "is DOWN" not in s.logs()
+
+
+def test_waiting_costs_no_cpu(stack):
+    """whoever an upload waits for, HAProxy sleeps meanwhile"""
+    s = stack(flt=HOLD + "request-oversize pass", glob="tune.sndbuf.server 16384", rules={"rules": [
+        {"match": {"uri_contains": "agent"}, "behavior": {"delay_ms": 1200}},
+        {"match": {"uri_contains": "later"}, "behavior": {"early": "body"}}]})
+
+    def busy(seconds=1):
+        def used():
+            f = Path(f"/proc/{s.proc.pid}/stat").read_text().rsplit(")", 1)[1].split()
+            return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+        time.sleep(0.15)
+        before = used()
+        time.sleep(seconds)
+        return used() - before
+
+    for what, uri, n, part in (("the client", "/echo", 200000, 100000), ("the client, almost done", "/echo", 100000, 99999),
+                               ("the agent", "/echo?agent", 100000, 100000), ("the agent, cut", "/echo?agent", 6000000, 6000000),
+                               ("the server", "/later", 3000000, 3000000)):
+        c, data = s.client(), pattern(n)
+        opened(c, uri, n)
+        t = threading.Thread(target=lambda: c.sock.sendall(data[:part]))
+        t.start()
+        assert busy() < 0.2, what
+        s.up.gate.set()
+        t.join()
+        c.sock.sendall(data[part:])
+        assert c.recv().status == (404 if uri == "/later" else 200), what
+        c.close()
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_next_request_behind_a_large_body(stack, chunked):
+    """what follows a body that came in a large buffer is read as ever: the next
+    head is found, wherever the body ends, and may not be larger than usual"""
+    s = stack(flt=HOLD)
+    head = "GET /echo?next HTTP/1.1\r\nHost: test.example\r\nX-Open: {}\r\n\r\n"
+    for n in (40000, 65536, 100000, 129700, 131072, 300000):
+        for size, status in ((1, 200), (9000, 200), (40000, 431), (200000, 431)):
+            c, data = s.client(), pattern(n)
+            framing = "Transfer-Encoding: chunked" if chunked else f"Content-Length: {n}"
+            out = (f"POST /echo HTTP/1.1\r\nHost: test.example\r\n{framing}\r\n\r\n".encode()
+                   + (chunk(data, 70000, "X-Sum: 42\r\n") if chunked else data) + head.format("x" * size).encode())
+
+            def send():
+                try:
+                    c.sock.sendall(out)
+                except OSError:
+                    pass        # refused, and closed, before it was all sent
+            t = threading.Thread(target=send)
+            t.start()
+            r = c.recv()
+            assert r.status == 200 and json.loads(r.body)["sha"] == sha(data), (n, size)
+            r = c.recv()
+            assert r.status == status, (n, size)
+            assert status != 200 or json.loads(r.body)["uri"] == "/echo?next"
+            t.join()
+            c.close()

@@ -1,0 +1,216 @@
+Use large buffers for HTTP/1 messages that are held in one
+
+A stream that waits for a body may put it in a large buffer. HTTP/1 connections
+go on with default ones: what is held in one piece is received and sent in steps
+of "tune.bufsize", each with a system call, a copy and, when receiving, a run of
+the stream's analysers.
+
+With this, a connection takes a large input buffer while the stream's own is
+large and the rest of the payload, or of the chunk, does not fit in a default
+one, and a large output buffer when what it is given to send is in one and does
+not fit either. They are freed as soon as they are empty, as the others are.
+
+Realigning a buffer takes a swap area of its size. The output buffer gets a large
+one where needed. The input buffer needs none: only the payload in progress is
+read into a large one, and what follows is parsed from a default one as before.
+
+Without "tune.bufsize.large", or for messages in default buffers, nothing
+changes. The addon needs none of this, it only makes held bodies cheaper.
+
+Against HAProxy 3.5.2.
+
+diff -ruN a/src/mux_h1.c b/src/mux_h1.c
+--- a/src/mux_h1.c
++++ b/src/mux_h1.c
+@@ -25,6 +25,7 @@
+ #include <haproxy/mux_h1-t.h>
+ #include <haproxy/pipe.h>
+ #include <haproxy/proxy.h>
++#include <haproxy/sc_strm.h>
+ #include <haproxy/session-t.h>
+ #include <haproxy/stats.h>
+ #include <haproxy/stconn.h>
+@@ -705,6 +706,77 @@
+ 		b_free(bptr);
+ 		offer_buffers(h1c->buf_wait.target, 1);
+ 	}
++}
++
++/* Realigns the output buffer, which may be a large one */
++static inline void h1_realign_obuf(struct h1c *h1c)
++{
++	char *swap = b_is_large(&h1c->obuf) ? get_large_trash_chunk()->area : trash.area;
++
++	b_slow_realign(&h1c->obuf, swap, b_data(&h1c->obuf));
++}
++
++/* If the <count> bytes to send from <buf> are in a large buffer and do not fit
++ * in a default one, allocates a large output buffer for them, so that they
++ * leave in one step instead of several. If there is an output buffer already,
++ * or no memory, nothing is done, and h1_get_obuf() does what it always does.
++ */
++static inline void h1_try_large_obuf(struct h1c *h1c, struct buffer *buf, size_t count)
++{
++	if (!b_size(&h1c->obuf) && count > global.tune.bufsize && b_is_large(buf))
++		b_alloc_large(&h1c->obuf);
++}
++
++/* If the stream receives a message in a large buffer and more of its payload is
++ * expected than what fits in a default one, uses a large input buffer, so that
++ * it is received in one step instead of several. The few bytes that may be left
++ * in the current one, which are payload too, are moved. As above, nothing is
++ * done without memory.
++ *
++ * A large input buffer never contains anything but the payload in progress, see
++ * h1_large_ibuf_room(). So what follows, a chunk size, trailers or another
++ * message, is parsed from a default one, as it must: the parser realigns it with
++ * a swap area of that size, and limits the size of headers by it.
++ */
++static inline void h1_try_large_ibuf(struct h1c *h1c)
++{
++	struct h1s *h1s = h1c->h1s;
++	struct buffer large = BUF_NULL;
++	struct h1m *h1m;
++
++	if (!global.tune.bufsize_large || !h1s || h1c->state != H1_CS_RUNNING ||
++	    b_is_large(&h1c->ibuf) || b_data(&h1c->ibuf) >= 1024)
++		return;
++
++	h1m = (!(h1c->flags & H1C_F_IS_BACK) ? &h1s->req : &h1s->res);
++	if (h1m->state != H1_MSG_DATA || h1m->curr_len <= global.tune.bufsize)
++		return;
++
++	/* the upper layer may also be a health-check, which has no channel */
++	if (!h1s_sc(h1s) || !sc_strm(h1s_sc(h1s)) || !b_is_large(sc_ib(h1s_sc(h1s))) ||
++	    !b_alloc_large(&large))
++		return;
++
++	large.head = sizeof(struct htx);
++	b_xfer(&large, &h1c->ibuf, b_data(&h1c->ibuf));
++	h1_release_buf(h1c, &h1c->ibuf);
++	h1c->ibuf = large;
++}
++
++/* Returns how much of the <room> in a large input buffer may be used: no more
++ * than what is missing of the payload, or of the current chunk.
++ */
++static inline size_t h1_large_ibuf_room(const struct h1c *h1c, size_t room)
++{
++	const struct h1s *h1s = h1c->h1s;
++	const struct h1m *h1m;
++
++	if (!h1s)
++		return 0;
++	h1m = (!(h1c->flags & H1C_F_IS_BACK) ? &h1s->req : &h1s->res);
++	if (h1m->state != H1_MSG_DATA || h1m->curr_len <= b_data(&h1c->ibuf))
++		return 0;
++	return MIN(room, h1m->curr_len - b_data(&h1c->ibuf));
+ }
+ 
+ static inline void h1c_report_term_evt(struct h1c *h1c, enum muxc_term_event_type type)
+@@ -2569,7 +2641,7 @@
+ 	TRACE_USER("sending request headers", H1_EV_TX_DATA|H1_EV_TX_HDRS, h1c->conn, h1s, htx);
+ 
+ 	if (b_space_wraps(&h1c->obuf))
+-		b_slow_realign(&h1c->obuf, trash.area, b_data(&h1c->obuf));
++		h1_realign_obuf(h1c);
+ 	outbuf = b_make(b_tail(&h1c->obuf), b_contig_space(&h1c->obuf), 0, 0);
+ 
+ 	sl = htx_get_blk_ptr(htx, blk);
+@@ -2655,7 +2727,7 @@
+ 	TRACE_USER("sending response headers", H1_EV_TX_DATA|H1_EV_TX_HDRS, h1c->conn, h1s, htx);
+ 
+ 	if (b_space_wraps(&h1c->obuf))
+-		b_slow_realign(&h1c->obuf, trash.area, b_data(&h1c->obuf));
++		h1_realign_obuf(h1c);
+ 	outbuf = b_make(b_tail(&h1c->obuf), b_contig_space(&h1c->obuf), 0, 0);
+ 
+ 	sl = htx_get_blk_ptr(htx, blk);
+@@ -2734,7 +2806,7 @@
+ 	TRACE_ENTER(H1_EV_TX_DATA|H1_EV_TX_HDRS, h1c->conn, h1s, htx, (size_t[]){count});
+ 
+ 	if (b_space_wraps(&h1c->obuf))
+-		b_slow_realign(&h1c->obuf, trash.area, b_data(&h1c->obuf));
++		h1_realign_obuf(h1c);
+ 	outbuf = b_make(b_tail(&h1c->obuf), b_contig_space(&h1c->obuf), 0, 0);
+ 
+ 	blk = htx_get_head_blk(htx);
+@@ -2893,7 +2965,7 @@
+ 	}
+ 
+ 	if (b_space_wraps(&h1c->obuf))
+-		b_slow_realign(&h1c->obuf, trash.area, b_data(&h1c->obuf));
++		h1_realign_obuf(h1c);
+ 	outbuf = b_make(b_tail(&h1c->obuf), b_contig_space(&h1c->obuf), 0, 0);
+ 
+ 	/* Deal with removed "Content-Length" or "Transfer-Encoding" headers during analysis */
+@@ -3278,7 +3350,7 @@
+ 	}
+ 
+ 	if (b_space_wraps(&h1c->obuf))
+-		b_slow_realign(&h1c->obuf, trash.area, b_data(&h1c->obuf));
++		h1_realign_obuf(h1c);
+ 	outbuf = b_make(b_tail(&h1c->obuf), b_contig_space(&h1c->obuf), 0, 0);
+ 
+ 
+@@ -3553,7 +3625,7 @@
+ 	}
+ 
+ 	if (b_space_wraps(&h1c->obuf))
+-		b_slow_realign(&h1c->obuf, trash.area, b_data(&h1c->obuf));
++		h1_realign_obuf(h1c);
+ 	outbuf = b_make(b_tail(&h1c->obuf), b_contig_space(&h1c->obuf), 0, 0);
+ 
+ 	while (blk) {
+@@ -3639,7 +3711,7 @@
+ 	TRACE_ENTER(H1_EV_TX_DATA|H1_EV_TX_TLRS, h1c->conn, h1s, htx, (size_t[]){count});
+ 
+ 	if (b_space_wraps(&h1c->obuf))
+-		b_slow_realign(&h1c->obuf, trash.area, b_data(&h1c->obuf));
++		h1_realign_obuf(h1c);
+ 	chunk_reset(&outbuf);
+ 	outbuf = b_make(b_tail(&h1c->obuf), b_contig_space(&h1c->obuf), 0, 0);
+ 
+@@ -3750,7 +3822,7 @@
+ 	}
+ 
+ 	if (b_space_wraps(&h1c->obuf))
+-		b_slow_realign(&h1c->obuf, trash.area, b_data(&h1c->obuf));
++		h1_realign_obuf(h1c);
+ 	outbuf = b_make(b_tail(&h1c->obuf), b_contig_space(&h1c->obuf), 0, 0);
+ 
+ 	/* Note: <outbuf> is only committed on success, so the message state
+@@ -3881,6 +3953,7 @@
+ 	if (h1s->flags & (H1S_F_MUX_ERROR|H1S_F_TX_BLK))
+ 		goto end;
+ 
++	h1_try_large_obuf(h1c, buf, count);
+ 	if (!h1_get_obuf(h1c)) {
+ 		TRACE_STATE("waiting for h1c obuf allocation", H1_EV_TX_DATA|H1_EV_H1S_BLK, h1c->conn, h1s);
+ 		goto end;
+@@ -4282,6 +4355,7 @@
+ 		return 1;
+ 	}
+ 
++	h1_try_large_ibuf(h1c);
+ 	if (!h1_get_ibuf(h1c)) {
+ 		TRACE_STATE("waiting for h1c ibuf allocation", H1_EV_H1C_RECV|H1_EV_H1C_BLK, h1c->conn);
+ 		return 0;
+@@ -4295,6 +4369,8 @@
+ 		b_slow_realign_ofs(&h1c->ibuf, trash.area, sizeof(struct htx));
+ 
+ 	max = buf_room_for_htx_data(&h1c->ibuf);
++	if (b_is_large(&h1c->ibuf))
++		max = h1_large_ibuf_room(h1c, max);
+ 
+ 	/* avoid useless reads after first responses */
+ 	if (!h1c->h1s ||
+@@ -5463,7 +5539,7 @@
+ 	}
+ 
+ 	if (b_space_wraps(&h1c->obuf))
+-		b_slow_realign(&h1c->obuf, trash.area, b_data(&h1c->obuf));
++		h1_realign_obuf(h1c);
+ 
+ 	if (b_contig_space(&h1c->obuf) <= offset) {
+ 		h1c->flags |= H1C_F_OUT_FULL;

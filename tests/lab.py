@@ -85,6 +85,7 @@ class Upstream:
         self.heads = 0
         self.cut = 0            # requests that ended early
         self.body_seen = 0      # of the current request
+        self.last_body = b""    # of the last whole request
         self.sent = 0
         self.pages = {}
         self.lock = threading.Lock()
@@ -158,6 +159,7 @@ class Upstream:
                 trailers.append(t.decode().strip())
         with self.lock:
             self.hits += 1
+            self.last_body = body
         path = re.sub("^https?://[^/?]*", "", uri).split("?")[0]
         kind, _, arg = path.strip("/").partition("/")
         n = int(arg) if arg.isdigit() else 0

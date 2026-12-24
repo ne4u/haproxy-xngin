@@ -34,7 +34,7 @@ scripts/bench.sh <nginx-x.y.z.tar.gz>           # both under load, about 5 minut
 To add it to a build of your own: apply `patches/`, copy `addon/` to `xngin/`
 in the HAProxy source tree and add `EXTRA_MAKE=xngin` to `make`.
 
-## The patch to HAProxy
+## The patches to HAProxy
 
 `patches/0001-mux-record-what-a-client-sends-first.patch` is needed for the
 HTTP/2 and HTTP/3 fingerprints, and for nothing else. HAProxy's HTTP/2 and
@@ -48,7 +48,13 @@ No header of a request is recorded: of an HTTP/3 request only what goes into the
 fingerprint is kept. Without `h2-inspect` in the configuration, nothing is
 recorded or allocated.
 
-The addon also builds without the patch (`scripts/build.sh stock` does). Then
+`patches/0002-mux-h1-use-large-buffers-for-messages-held-in-one.patch` makes held
+bodies cheaper, and does nothing else. The addon keeps a body that outgrows
+`tune.bufsize` in a large buffer, but HAProxy's HTTP/1 code still receives and
+sends it in steps of 16 KB. With the patch it uses large buffers for such a body
+as well. Messages that are not held are handled as before.
+
+The addon also builds without the patches (`scripts/build.sh stock` does). Then
 `h2-inspect` is a configuration error, and everything else works. JA4, JA4T,
 JA4H and the bans need no patch.
 
@@ -113,7 +119,7 @@ backend agents
 | `tcp-inspect` | off | send JA4T |
 | `ja4h-inspect` | off | send JA4H and its raw form |
 | `ja4h-h3-host` | off | count `host` in JA4H over HTTP/3, as Angie does; without it as nginx |
-| `h2-inspect` | off | send the HTTP/2 and HTTP/3 fingerprints; needs the patch |
+| `h2-inspect` | off | send the HTTP/2 and HTTP/3 fingerprints; needs the first patch |
 
 **Verdict cache**
 
@@ -210,10 +216,13 @@ HAProxy's Prometheus exporter has not been tried with them.
   `tune.memory.hot-size` to 4 MiB (HAProxy's own default is 512 KiB) if the
   configuration does not set them. The second is memory that each thread keeps
   for reuse, instead of asking the system for the large buffers again and again.
+- A held body goes to the agent as it arrives. One that comes in quickly is sent in
+  fewer, larger pieces: up to 64 KB of it wait for more, for 1 to 2 ms at most.
 - **If most held bodies have about the same size**, a `tune.bufsize` that they
   fit in together with their headers saves the most CPU time: with 64 KB bodies,
-  `tune.bufsize 81920` did 19 to 33% more requests per second. Every buffer of
-  every connection takes that much memory then, so it is not the default.
+  `tune.bufsize 81920` did 13 to 17% more requests per second, and 23 to 30% more
+  without the second patch. Every buffer of every connection takes that much
+  memory then, so it is not the default.
 - A server that dies while its response is held gives 502, one that goes silent
   504. Nothing of the held part is sent.
 - **An agent that announces a streamed body and does not deliver it** never

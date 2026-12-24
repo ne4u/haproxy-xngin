@@ -58,6 +58,8 @@ enum hold {
 	HOLD_REPLAY,    /* released: putting the stored body back */
 };
 
+#define BURST           65536   /* a body waits for more of itself up to here, see burst() */
+
 /* the body of one message, held in its channel or taken out of it */
 struct body {
 	enum hold hold;
@@ -67,11 +69,14 @@ struct body {
 	int eos;                        /* see hide_close() */
 	int stored;                     /* it is in <data>, and nothing of it in the channel */
 	size_t len;                     /* bytes held, wherever they are */
+	size_t grown;                   /* those that came since the last look */
 	struct xbuf data;
 	size_t sent;                    /* part of <len> the agent has */
 	size_t pos;                     /* part of <data> put back */
 	size_t ahead;                   /* put back, not yet seen by http_payload */
 	struct xbuf trailers;           /* as KV entries */
+	int pause;                      /* until then, see burst(); a tick */
+	int exp;                        /* the channel's analyse_exp meanwhile */
 };
 
 struct xngin_ctx {
@@ -1155,20 +1160,46 @@ static int collect(struct body *b, struct channel *chn)
 	const struct htx *htx = htxbuf(&chn->buf);
 	const struct htx_blk *blk = htx_get_tail_blk(htx);
 	int ended = blk && (blk->flags & HTX_BLK_FL_EOM);
+	size_t had = b->len;
+	int ret = 1;
 
-	if (b->stored || b->hold != HOLD_WAIT)
-		return store(b, chn);
-	if (!ended && (channel_htx_full(chn, htx, global.tune.maxrewrite) || sc_waiting_room(chn_prod(chn))) &&
-	    !enlarge(chn))
-		return store(b, chn);
-	if (ended)
-		b->eom = 1;
-	b->len = 0;
-	htx = htxbuf(&chn->buf);
-	for (blk = eoh_blk(htx); blk; blk = htx_get_next_blk(htx, blk))
-		if (htx_get_blk_type(blk) == HTX_BLK_DATA)
-			b->len += htx_get_blksz(blk);
+	if (b->stored || b->hold != HOLD_WAIT ||
+	    (!ended && (channel_htx_full(chn, htx, global.tune.maxrewrite) || sc_waiting_room(chn_prod(chn))) &&
+	     !enlarge(chn)))
+		ret = store(b, chn);
+	else {
+		if (ended)
+			b->eom = 1;
+		b->len = 0;
+		htx = htxbuf(&chn->buf);
+		for (blk = eoh_blk(htx); blk; blk = htx_get_next_blk(htx, blk))
+			if (htx_get_blk_type(blk) == HTX_BLK_DATA)
+				b->len += htx_get_blksz(blk);
+	}
+	b->grown = b->len > had ? b->len - had : 0;
+	return ret;
+}
+
+/* Every write wakes the agent up. So while a body comes in quickly, half a buffer
+ * or more at once, the rest is waited for, up to BURST bytes and for a millisecond
+ * or two. Returns 1 to do that; resume() comes first on the way back.
+ */
+static int burst(struct body *b, struct channel *chn)
+{
+	if (b->hold != HOLD_WAIT || b->eom || b->cut || b->grown < global.tune.bufsize / 2 ||
+	    b->len - b->sent >= BURST)
+		return 0;
+	b->exp = chn->analyse_exp;
+	b->pause = tick_add(now_ms, 1);
+	chn->analyse_exp = b->pause;
 	return 1;
+}
+
+static void resume(struct body *b, struct channel *chn)
+{
+	if (tick_isset(b->pause))
+		chn->analyse_exp = b->exp;
+	b->pause = TICK_ETERNITY;
 }
 
 /* makes room in the head for <n> bytes of headers, which a body may be taking */
@@ -1567,6 +1598,7 @@ static int sync_step(const struct xngin_conf *conf, const struct xngin_step *st,
 	struct xngin_xstream *xs = &ctx->req;
 	struct xbuf *b;
 
+	resume(body, chn);
 	if (xs->state == XS_IDLE) {
 		xngin_xs_done(&ctx->bg);
 		chn->analyse_exp = tick_add(now_ms, st->timeout);
@@ -1579,6 +1611,8 @@ static int sync_step(const struct xngin_conf *conf, const struct xngin_step *st,
 			return reply_status(s, 500);
 	}
  again:
+	if ((xs->state == XS_OPEN || (xs->state == XS_CONN && xngin_xs_ready(xs))) && burst(body, chn))
+		return DO_WAIT;
 	if (xs->state == XS_CONN && xngin_xs_ready(xs)) {
 		b = scratch(&notify_buf);
 		if (!build_notify(b, conf, st, s, ctx, xs))
@@ -2151,6 +2185,7 @@ static int response_step(const struct xngin_conf *conf, struct xngin_ctx *ctx, s
 		xngin_xs_connect(st->grp, &ctx->res, s, 0);
 	}
 
+	resume(&ctx->res_body, chn);
 	if (!collect(&ctx->res_body, chn))
 		return reply_status(s, 500);
 	status = server_failed(ctx, s, chn);
@@ -2162,6 +2197,9 @@ static int response_step(const struct xngin_conf *conf, struct xngin_ctx *ctx, s
 		return oversize(conf, ctx, s, f, chn);
 
  again:
+	if ((ctx->res.state == XS_OPEN || (ctx->res.state == XS_CONN && xngin_xs_ready(&ctx->res))) &&
+	    burst(&ctx->res_body, chn))
+		return DO_WAIT;
 	if (ctx->res.state == XS_CONN && xngin_xs_ready(&ctx->res)) {
 		int empty = ctx->res_body.eom && !ctx->res_body.len;
 

@@ -356,3 +356,17 @@ def test_soft_stop_lets_held_responses_finish(stack):
     assert r.status == 200 and r.body == pattern(500000)
     c.close()
     wait_for(lambda: s.proc.poll() is not None, 5, "the old process to end")
+
+
+def test_quick_start_then_silence(stack):
+    """what came quickly waits for more of itself, but not for long"""
+    s = stack(flt="response hold timeout 300ms response-body-max 8m", back="timeout server 900ms")
+    for i, n in enumerate((20000, 60000)):
+        got = []
+        t = threading.Thread(target=lambda: got.append(s.get(f"/stall/{n}")))
+        t.start()
+        t0 = time.monotonic()
+        s.stats(lambda st: st["body_bytes"] == (10000, 40000)[i])
+        assert time.monotonic() - t0 < 0.8
+        t.join()
+        assert got[0].status == 504, n
