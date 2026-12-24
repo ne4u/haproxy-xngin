@@ -1,0 +1,113 @@
+/* XNAP v2 codec: varints, typed values, frames and verdicts.
+ *
+ * No HAProxy dependency, so it can be unit tested and fuzzed on its own.
+ * Wire format: SPEC.md in the nginx-xngin repository.
+ */
+#ifndef XNGIN_XNAP_H
+#define XNGIN_XNAP_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define XNAP_VERSION        2
+#define XNAP_MAX_FRAME      16384   /* what we offer, and the default */
+#define XNAP_MIN_FRAME      1024    /* the least an agent may negotiate */
+#define XNAP_MAX_DEPTH      32      /* deepest KVL nesting accepted */
+#define XNAP_FRAME_HDR_MAX  25      /* type, flags, and two 10-byte varints */
+
+enum {
+	XNAP_ENGINE_HELLO = 0x01, XNAP_AGENT_HELLO, XNAP_DISCON, XNAP_NOTIFY,
+	XNAP_VERDICT, XNAP_BODY, XNAP_ABORT, XNAP_PING, XNAP_PONG, XNAP_CONTROL,
+};
+
+enum {
+	XNAP_T_NULL = 0, XNAP_T_TRUE, XNAP_T_FALSE, XNAP_T_INT32, XNAP_T_INT64,
+	XNAP_T_UINT32, XNAP_T_UINT64, XNAP_T_IPV4, XNAP_T_IPV6, XNAP_T_STR,
+	XNAP_T_BIN, XNAP_T_KVL, XNAP_T_STRLIST,
+};
+
+#define XNAP_F_HAS_BODY     (1U << 8)   /* NOTIFY */
+#define XNAP_F_LAST         (1U << 8)   /* BODY */
+
+#define XNAP_CAP_BODY       0x01
+#define XNAP_CAP_RESP       0x08
+#define XNAP_CAP_PUSH       0x10
+
+/* a byte range that belongs to someone else */
+struct xstr {
+	const char *p;
+	size_t n;
+};
+
+/* growable output buffer; <err> sticks once an allocation failed */
+struct xbuf {
+	char *p;
+	size_t n, size;
+	int err;
+};
+
+struct xval {
+	uint8_t type;
+	uint64_t u;      /* UINT32/64, TRUE/FALSE as 1/0, item count of a STRLIST */
+	int64_t i;       /* INT32/64 */
+	struct xstr s;   /* STR, BIN, IPV4, IPV6; the raw content of KVL, STRLIST */
+};
+
+struct xnap_frame {
+	uint8_t type;
+	uint32_t flags;
+	uint64_t sid, fid;
+	struct xstr payload;
+};
+
+enum { XNAP_ACT_NONE = 0, XNAP_ACT_ALLOW, XNAP_ACT_DENY, XNAP_ACT_REDIRECT };
+
+/* fields point into the payload the verdict was parsed from; an absent
+ * string field has a NULL <p>
+ */
+struct xnap_verdict {
+	int action;
+	int has_status, has_score, body_stream;
+	int64_t status, score;
+	struct xstr body, content_type, location, reason;
+	struct xstr hdr_set, hdr_unset, res_hdr_set, res_hdr_unset, vars;
+	struct xstr res_body, req_body, req_uri, req_args;
+};
+
+static inline struct xstr xstr2(const void *p, size_t n)
+{
+	struct xstr s = { (const char *)p, n };
+	return s;
+}
+
+int xstr_eq(struct xstr a, const char *b);
+
+int xbuf_room(struct xbuf *b, size_t n);
+void xbuf_put(struct xbuf *b, const void *p, size_t n);
+void xbuf_free(struct xbuf *b);
+void xbuf_varint(struct xbuf *b, uint64_t v);
+
+void xnap_kv_str(struct xbuf *b, const char *name, struct xstr v);
+void xnap_kv_uint(struct xbuf *b, const char *name, uint8_t type, uint64_t v);
+void xnap_kv_bool(struct xbuf *b, const char *name, int v);
+void xnap_kv_ip(struct xbuf *b, const char *name, const void *addr, int v6);
+void xnap_kv_kvl(struct xbuf *b, const char *name, const struct xbuf *kvl);
+void xnap_ent_str(struct xbuf *b, struct xstr name, struct xstr v);
+
+void xnap_frame_put(struct xbuf *b, uint8_t type, uint32_t flags,
+                    uint64_t sid, uint64_t fid, struct xstr payload);
+int xnap_frame_get(const char *p, size_t n, size_t max,
+                   struct xnap_frame *f, size_t *used);
+
+int xnap_kv_next(struct xstr *in, struct xstr *name, struct xval *v);
+int xnap_str_next(struct xstr *in, struct xstr *s);
+int xnap_verdict_get(struct xstr payload, struct xnap_verdict *v);
+
+/* writes the JA4 of a raw ClientHello handshake message (4-byte header
+ * included) to <out>; returns its length, or 0 when it does not parse
+ */
+#define XNGIN_JA4_LEN 36
+size_t xngin_ja4(const uint8_t *ch, size_t n, char transport,
+                 char out[XNGIN_JA4_LEN + 1]);
+
+#endif
