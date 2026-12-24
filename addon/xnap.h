@@ -27,9 +27,12 @@ enum {
 };
 
 #define XNAP_F_HAS_BODY     (1U << 8)   /* NOTIFY */
+#define XNAP_F_ASYNC        (1U << 9)   /* NOTIFY */
 #define XNAP_F_LAST         (1U << 8)   /* BODY */
+#define XNAP_F_TRUNCATED    (1U << 9)   /* BODY */
 
 #define XNAP_CAP_BODY       0x01
+#define XNAP_CAP_ASYNC      0x02
 #define XNAP_CAP_RESP       0x08
 #define XNAP_CAP_PUSH       0x10
 

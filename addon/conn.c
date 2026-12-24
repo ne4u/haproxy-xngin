@@ -5,6 +5,7 @@
  * uses the configured backend, so connecting, TLS, health checks, name
  * resolution and load balancing are HAProxy's own.
  */
+#include <arpa/inet.h>
 #include <string.h>
 
 #include <haproxy/api.h>
@@ -25,19 +26,23 @@
 #define HELLO_TIMEOUT   5000    /* ms for the agent to answer our hello */
 #define HOUSEKEEPING    1000    /* ms between looks at an idle connection */
 #define MAX_STREAMS     4096
+#define MAX_BAN_TTL     86400   /* s */
+#define TAP_QUEUE       (4U << 20) /* unsent bytes at which copies stop */
 
 struct xngin_conn {
 	struct xngin_conf *conf;
 	struct appctx *appctx;
-	struct eb_root streams;         /* XS_OPEN */
+	struct eb_root streams;         /* XS_OPEN, XS_STREAM */
 	struct list waiters;            /* XS_CONN */
 	struct xbuf out, in;
 	size_t out_pos;                 /* sent part of <out> */
 	uint64_t next_sid;
 	uint64_t max_streams;
+	uint64_t caps;                  /* what both sides can do */
 	unsigned int nb_streams;
 	size_t max_frame;
 	int hello_exp;
+	int seen;                       /* when the agent was last heard of */
 	unsigned int ready:1;           /* AGENT_HELLO received */
 	unsigned int closing:1;         /* takes no new stream */
 	unsigned int broken:1;          /* protocol error or no memory */
@@ -45,11 +50,16 @@ struct xngin_conn {
 
 static struct applet xngin_applet;
 
+#define CAPS_DEFAULT 0          /* of an agent that does not say */
+#define OUR_CAPS (XNAP_CAP_BODY | XNAP_CAP_ASYNC | XNAP_CAP_RESP | XNAP_CAP_PUSH)
+
 static void xs_wake(struct xngin_xstream *xs, enum xngin_xs state)
 {
 	xs->state = state;
-	xs->conn = NULL;
-	task_wakeup(xs->strm->task, TASK_WOKEN_MSG);
+	if (state != XS_STREAM)
+		xs->conn = NULL;
+	if (!xs->tap)
+		task_wakeup(xs->strm->task, TASK_WOKEN_MSG);
 }
 
 /* no new stream may use <c> from now on */
@@ -103,7 +113,7 @@ static void conn_hello(struct xngin_conn *c)
 	xnap_kv_uint(&kv, "max-streams", XNAP_T_UINT64, MAX_STREAMS);
 	xnap_kv_str(&kv, "engine-id", xstr2(engine_id, strlen(engine_id)));
 	xnap_kv_uint(&kv, "capabilities", XNAP_T_UINT64,
-	             XNAP_CAP_BODY | XNAP_CAP_RESP | XNAP_CAP_PUSH);
+	             OUR_CAPS);
 	if (kv.err)
 		c->broken = 1;
 	else
@@ -114,6 +124,7 @@ static void conn_hello(struct xngin_conn *c)
 static int conn_agent_hello(struct xngin_conn *c, struct xstr in)
 {
 	struct xngin_xstream *xs, *back;
+	uint64_t nb = 0;
 	struct xstr name;
 	struct xval v;
 	int ret;
@@ -132,21 +143,50 @@ static int conn_agent_hello(struct xngin_conn *c, struct xstr in)
 		}
 		if (xstr_eq(name, "max-streams"))
 			c->max_streams = MIN(v.u, MAX_STREAMS);
+		if (xstr_eq(name, "capabilities"))
+			c->caps = v.u & OUR_CAPS;
 	}
 	if (ret < 0)
 		return 0;
 
 	c->ready = 1;
-	list_for_each_entry_safe(xs, back, &c->waiters, wait)
-		task_wakeup(xs->strm->task, TASK_WOKEN_MSG);
+	list_for_each_entry_safe(xs, back, &c->waiters, wait) {
+		if (nb++ < c->max_streams) {
+			task_wakeup(xs->strm->task, TASK_WOKEN_MSG);
+			continue;
+		}
+		LIST_DEL_INIT(&xs->wait);
+		xs_wake(xs, XS_FAILED);
+	}
 	return 1;
 }
 
+/* the address of a ban: binary, or as text */
+static void ban_ip(struct xval v, unsigned int ttl)
+{
+	char txt[INET6_ADDRSTRLEN];
+	uint8_t ip[16];
+
+	if (v.type == XNAP_T_IPV4 || v.type == XNAP_T_IPV6) {
+		xngin_ban_ip(v.s.p, v.type == XNAP_T_IPV6, ttl);
+		return;
+	}
+	if (v.type != XNAP_T_STR || !v.s.n || v.s.n >= sizeof(txt))
+		return;
+	memcpy(txt, v.s.p, v.s.n);
+	txt[v.s.n] = 0;
+	if (inet_pton(AF_INET, txt, ip) == 1)
+		xngin_ban_ip(ip, 0, ttl);
+	else if (inet_pton(AF_INET6, txt, ip) == 1)
+		xngin_ban_ip(ip, 1, ttl);
+}
+
+/* bans; an operation we do not know, or one that is malformed, is dropped */
 static void conn_control(struct xstr in)
 {
 	struct xstr name, op = { 0 }, ja4 = { 0 };
+	struct xval v, ip = { 0 };
 	uint64_t ttl = 300;
-	struct xval v;
 	int ret;
 
 	while ((ret = xnap_kv_next(&in, &name, &v)) > 0) {
@@ -154,12 +194,76 @@ static void conn_control(struct xstr in)
 			op = v.s;
 		else if (v.type == XNAP_T_STR && xstr_eq(name, "ja4"))
 			ja4 = v.s;
-		else if ((v.type == XNAP_T_UINT32 || v.type == XNAP_T_UINT64) &&
-		         xstr_eq(name, "ttl"))
-			ttl = v.u;
+		else if (xstr_eq(name, "ip"))
+			ip = v;
+		else if (xstr_eq(name, "ttl")) {
+			if (v.type != XNAP_T_UINT32 && v.type != XNAP_T_UINT64)
+				return;
+			ttl = MIN(v.u, MAX_BAN_TTL);
+		}
 	}
-	if (ret == 0 && xstr_eq(op, "ban-ja4") && ja4.n)
-		xngin_ja4_ban(ja4, MIN(ttl, 86400));
+	if (ret < 0)
+		return;
+	if (xstr_eq(op, "ban-ja4"))
+		xngin_ban(XNGIN_BAN_JA4, ja4, ttl);
+	else if (xstr_eq(op, "ban-ip"))
+		ban_ip(ip, ttl);
+}
+
+/* the agent is done with <xs>, or we are with the agent */
+static void stream_end(struct xngin_conn *c, struct xngin_xstream *xs, enum xngin_xs state)
+{
+	eb64_delete(&xs->node);
+	c->nb_streams--;
+	xs_wake(xs, state);
+}
+
+static void stream_drop(struct xngin_conn *c, struct xngin_xstream *xs)
+{
+	conn_put(c, XNAP_ABORT, 0, xs->node.key, xs->fid++, xstr2(NULL, 0));
+	stream_end(c, xs, XS_FAILED);
+}
+
+static void stream_verdict(struct xngin_conn *c, struct xngin_xstream *xs, struct xstr payload)
+{
+	struct xnap_verdict v;
+
+	if (xs->state == XS_STREAM) {
+		stream_drop(c, xs);            /* one is all it may send */
+		return;
+	}
+	xbuf_put(&xs->verdict, payload.p, payload.n);
+	if (xs->verdict.err)
+		stream_end(c, xs, XS_FAILED);
+	else if (!xs->tap && xnap_verdict_get(payload, &v) >= 0 && v.body_stream &&
+	         (v.action == XNAP_ACT_ALLOW || v.action == XNAP_ACT_DENY)) {
+		xs->committed = v.action;
+		xs->progress = 1;
+		xs_wake(xs, XS_STREAM);
+	}
+	else
+		stream_end(c, xs, XS_VERDICT);
+}
+
+static void stream_body(struct xngin_conn *c, struct xngin_xstream *xs, const struct xnap_frame *f)
+{
+	if (xs->state != XS_STREAM)
+		return;
+	if (f->payload.n > xs->page_max - xs->page.n) {
+		send_log(c->conf->px, LOG_WARNING, "xngin: body streamed by agent %s is over its limit\n",
+		         c->conf->be->id);
+		stream_drop(c, xs);
+		return;
+	}
+	xbuf_put(&xs->page, f->payload.p, f->payload.n);
+	if (xs->page.err)
+		stream_drop(c, xs);
+	else if (f->flags & XNAP_F_LAST)
+		stream_end(c, xs, XS_VERDICT);
+	else {
+		xs->progress = 1;
+		xs_wake(xs, XS_STREAM);
+	}
 }
 
 /* returns 0 when the connection must be closed */
@@ -176,17 +280,18 @@ static int conn_frame(struct xngin_conn *c, const struct xnap_frame *f)
 		return conn_agent_hello(c, f->payload);
 
 	case XNAP_VERDICT:
+	case XNAP_BODY:
 	case XNAP_ABORT:
 		node = eb64_lookup(&c->streams, f->sid);
 		if (!node)
 			return 1;       /* crossed our own ABORT */
 		xs = container_of(node, struct xngin_xstream, node);
-		eb64_delete(node);
-		c->nb_streams--;
 		if (f->type == XNAP_VERDICT)
-			xbuf_put(&xs->verdict, f->payload.p, f->payload.n);
-		xs_wake(xs, f->type == XNAP_VERDICT && !xs->verdict.err ?
-		        XS_VERDICT : XS_FAILED);
+			stream_verdict(c, xs, f->payload);
+		else if (f->type == XNAP_BODY)
+			stream_body(c, xs, f);
+		else
+			stream_end(c, xs, XS_FAILED);
 		return 1;
 
 	case XNAP_PING:
@@ -246,6 +351,7 @@ static void xngin_applet_fct(struct appctx *appctx)
 			b_getblk(buf, c->in.p + c->in.n, n, 0);
 			c->in.n += n;
 			applet_skip_input(appctx, n);
+			c->seen = now_ms;
 			conn_parse(c);
 		}
 		else
@@ -259,6 +365,16 @@ static void xngin_applet_fct(struct appctx *appctx)
 	if (!c->broken && !c->ready && tick_is_expired(c->hello_exp, now_ms)) {
 		send_log(c->conf->px, LOG_ERR, "xngin: no hello from agent %s\n", c->conf->be->id);
 		c->broken = 1;
+	}
+
+	/* Streams can be open and silent for good reasons: a slow upload, a
+	 * copied response that takes its time. An agent that lives answers this,
+	 * so that the backend's "timeout server" only finds the others.
+	 */
+	if (!c->broken && c->ready && c->nb_streams &&
+	    tick_is_expired(tick_add(c->seen, HOUSEKEEPING), now_ms)) {
+		conn_put(c, XNAP_PING, 0, 0, 0, xstr2(NULL, 0));
+		c->seen = now_ms;
 	}
 
 	n = c->out.n - c->out_pos;
@@ -359,6 +475,7 @@ static struct xngin_conn *agent_conn_new(struct xngin_conf *conf)
 	c->next_sid = 1;
 	c->max_frame = XNAP_MAX_FRAME;
 	c->max_streams = MAX_STREAMS;
+	c->caps = CAPS_DEFAULT;
 	c->hello_exp = tick_add(now_ms, HELLO_TIMEOUT);
 	LIST_INIT(&c->waiters);
 
@@ -421,9 +538,39 @@ int xngin_xs_connect(struct xngin_conf *conf, struct xngin_xstream *xs, struct s
 	return 1;
 }
 
+/* For a copy nobody waits for: only over a connection that is there and has
+ * room, and never so many that requests go without.
+ */
+int xngin_xs_tap(struct xngin_conf *conf, struct xngin_xstream *xs, struct stream *s)
+{
+	const uint64_t need = XNAP_CAP_RESP | XNAP_CAP_ASYNC | XNAP_CAP_BODY;
+	struct xngin_conn *c = conf->conns[tid];
+
+	if (!c || !c->ready || (c->caps & need) != need || c->nb_streams >= c->max_streams / 2)
+		return 0;
+	xs->strm = s;
+	xs->conn = c;
+	xs->tap = 1;
+	xs->state = XS_CONN;
+	LIST_APPEND(&c->waiters, &xs->wait);
+	return !xngin_xs_congested(xs);
+}
+
 int xngin_xs_ready(const struct xngin_xstream *xs)
 {
 	return xs->conn && xs->conn->ready;
+}
+
+/* only once the connection is ready */
+int xngin_xs_can(const struct xngin_xstream *xs, unsigned int caps)
+{
+	return (xs->conn->caps & caps) == caps;
+}
+
+/* the agent reads slower than we send */
+int xngin_xs_congested(const struct xngin_xstream *xs)
+{
+	return xs->conn->out.n - xs->conn->out_pos > TAP_QUEUE;
 }
 
 size_t xngin_xs_max_payload(const struct xngin_xstream *xs)
@@ -448,18 +595,30 @@ int xngin_xs_send(struct xngin_xstream *xs, uint8_t type, uint32_t flags, struct
 	return !c->broken;
 }
 
-/* Done with <xs>, whatever its state; an open stream gets an ABORT. */
-void xngin_xs_close(struct xngin_xstream *xs)
+static void xs_close(struct xngin_xstream *xs, int abort)
 {
 	struct xngin_conn *c = xs->conn;
 
 	if (xs->state == XS_CONN)
 		LIST_DEL_INIT(&xs->wait);
-	else if (xs->state == XS_OPEN) {
+	else if (xs->state == XS_OPEN || xs->state == XS_STREAM) {
 		eb64_delete(&xs->node);
 		c->nb_streams--;
-		conn_put(c, XNAP_ABORT, 0, xs->node.key, xs->fid++, xstr2(NULL, 0));
+		if (abort)
+			conn_put(c, XNAP_ABORT, 0, xs->node.key, xs->fid++, xstr2(NULL, 0));
 	}
 	xs->conn = NULL;
 	xs->state = XS_CLOSED;
+}
+
+/* Done with <xs>, whatever its state; an open stream gets an ABORT. */
+void xngin_xs_close(struct xngin_xstream *xs)
+{
+	xs_close(xs, 1);
+}
+
+/* Same after LAST, when the verdict does not matter: the agent may go on. */
+void xngin_xs_done(struct xngin_xstream *xs)
+{
+	xs_close(xs, 0);
 }

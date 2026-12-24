@@ -140,7 +140,7 @@ def test_h2(stack, certs):
     assert curl(base + "/chunked/3000000?slow") == lab.pattern(3000000)
     kv = s.stats(lambda st: st["res_notifies"] == 2)["last_request"]
     assert kv["http-version"] == "2.0" and kv["uri"] == "/chunked/3000000?slow"
-    assert kv["host"] == f"b.example:{s.tls_port}" and kv["alpn"] == "h2"
+    assert kv["host"] == "b.example" and kv["alpn"] == "h2"
     # several held responses on one connection
     urls = [f"{base}/bytes/{n}?slow" for n in (700001, 700002, 700003, 700004)]
     out = curl("--parallel", *sum((["-o", f"{s.tmp}/o{i}", u] for i, u in enumerate(urls)), []))

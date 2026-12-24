@@ -12,28 +12,13 @@
 #include <haproxy/openssl-compat.h>
 #include <haproxy/proxy.h>
 #include <haproxy/ssl_sock.h>
-#include <haproxy/thread.h>
-#include <haproxy/ticks.h>
 #include <haproxy/tools.h>
-#include <import/ebsttree.h>
 
 #include "xngin.h"
-
-#define MAX_BANS        10000
-#define MAX_JA4         256
 
 #if !defined(HAVE_SSL_CLIENT_HELLO_CB) || defined(OPENSSL_IS_BORINGSSL) || defined(OPENSSL_IS_AWSLC)
 #define XNGIN_NO_TLS_INSPECT
 #endif
-
-struct ban {
-	int expire;
-	struct ebmb_node node;          /* must be last: the key follows */
-};
-
-static struct eb_root bans = EB_ROOT_UNIQUE;
-static unsigned int nb_bans;
-__decl_thread(static HA_RWLOCK_T bans_lock);
 
 struct hello {
 	char ja4[XNGIN_JA4_LEN + 1];    /* empty: it did not parse */
@@ -44,65 +29,7 @@ struct hello {
 static int hello_idx = -1;      /* struct hello of an SSL */
 static int inspect_idx = -1;    /* set on the SSL_CTX of an inspected bind */
 
-/* Bans are kept per process: every filter of it sees them. */
-void xngin_ja4_ban(struct xstr ja4, unsigned int ttl)
-{
-	struct ebmb_node *node, *next;
-	struct ban *b, *old;
-
-	if (!ja4.n || ja4.n > MAX_JA4 || memchr(ja4.p, 0, ja4.n))
-		return;
-	b = calloc(1, sizeof(*b) + ja4.n + 1);
-	if (!b)
-		return;
-	memcpy(b->node.key, ja4.p, ja4.n);
-	b->expire = tick_add(now_ms, ttl * 1000);
-
-	HA_RWLOCK_WRLOCK(OTHER_LOCK, &bans_lock);
-	node = ebst_lookup(&bans, (const char *)b->node.key);
-	if (node || !ttl) {
-		if (node) {
-			old = container_of(node, struct ban, node);
-			ebmb_delete(node);
-			free(old);
-			_HA_ATOMIC_DEC(&nb_bans);
-		}
-	}
-	else if (nb_bans >= MAX_BANS) {
-		for (node = ebmb_first(&bans); node; node = next) {
-			next = ebmb_next(node);
-			old = container_of(node, struct ban, node);
-			if (tick_is_expired(old->expire, now_ms)) {
-				ebmb_delete(node);
-				free(old);
-				_HA_ATOMIC_DEC(&nb_bans);
-			}
-		}
-	}
-	if (ttl && nb_bans < MAX_BANS) {
-		ebst_insert(&bans, &b->node);
-		_HA_ATOMIC_INC(&nb_bans);
-		b = NULL;
-	}
-	HA_RWLOCK_WRUNLOCK(OTHER_LOCK, &bans_lock);
-	free(b);
-}
-
 #ifndef XNGIN_NO_TLS_INSPECT
-
-static int ja4_banned(const char *ja4)
-{
-	struct ebmb_node *node;
-	int ret;
-
-	if (!*ja4 || !_HA_ATOMIC_LOAD(&nb_bans))
-		return 0;
-	HA_RWLOCK_RDLOCK(OTHER_LOCK, &bans_lock);
-	node = ebst_lookup(&bans, ja4);
-	ret = node && !tick_is_expired(container_of(node, struct ban, node)->expire, now_ms);
-	HA_RWLOCK_RDUNLOCK(OTHER_LOCK, &bans_lock);
-	return ret;
-}
 
 static void hello_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad, int idx,
                        long argl, void *argp)
@@ -142,7 +69,7 @@ static int hello_check(SSL *ssl, int *al, void *arg)
 {
 	struct hello *h = SSL_get_ex_data(ssl, hello_idx);
 
-	if (h && ja4_banned(h->ja4)) {
+	if (h && xngin_banned(XNGIN_BAN_JA4, h->ja4)) {
 		*al = SSL_AD_ACCESS_DENIED;
 		return SSL_CLIENT_HELLO_ERROR;
 	}
@@ -168,7 +95,6 @@ int xngin_tls_enable(struct xngin_conf *conf, char **err)
 	int found = 0;
 
 	if (hello_idx < 0) {
-		HA_RWLOCK_INIT(&bans_lock);
 		hello_idx = SSL_get_ex_new_index(0, NULL, NULL, NULL, hello_free);
 		inspect_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, NULL);
 		if (hello_idx < 0 || inspect_idx < 0 ||

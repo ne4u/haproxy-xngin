@@ -165,12 +165,6 @@ def test_response_fail_policy(stack, mode, status):
             assert r.body == pattern(700000)
 
 
-def test_streamed_replacement_is_refused(stack):
-    s = stack(rules={"res_rules": [{"match": {}, "verdict": {"action": "allow", "body_stream": 1},
-                                    "behavior": {"stream_body": "x"}}]}, flt=HOLD + " fail open")
-    assert s.get("/bytes/100").status == 503
-
-
 def test_agent_lost_mid_hold(stack):
     s = stack(rules={"res_rules": [{"match": {}, "behavior": {"drop": True}}]},
               flt="response hold response-body-max 8m timeout 10s fail open", nbthread=1)

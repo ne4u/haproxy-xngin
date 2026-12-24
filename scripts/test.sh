@@ -7,7 +7,7 @@ VARIANT=plain
 PRE=
 case ${1:-} in
 plain|asan) VARIANT=$1; shift ;;
-codec)	shift; set -- tests/test_codec.py "$@"
+codec)	shift; set -- tests/test_codec.py tests/test_fp.py "$@"
 	PRE='PYTHONMALLOC=malloc LD_PRELOAD=$(gcc -print-file-name=libasan.so) XNGIN_CFLAGS=-fsanitize=address,undefined' ;;
 esac
 HARNESS=${XNGIN_HARNESS:-$PWD/../nginx-xngin/test/harness}

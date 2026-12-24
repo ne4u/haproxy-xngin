@@ -1,6 +1,7 @@
 """Test stack: HAProxy with the addon, nginx-xngin's stub agent, an upstream."""
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -40,10 +41,23 @@ def wait_for(fn, timeout=8, what="condition"):
     raise AssertionError(f"timed out waiting for {what}")
 
 
+_ports = itertools.count()
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """Below the range outgoing connections take theirs from, and apart from
+    the other xdist workers: a port must still be free when the server binds it."""
+    base = 10000 + 1000 * int(os.environ.get("PYTEST_XDIST_WORKER", "gw0")[2:])
+    while True:
+        port = base + next(_ports) % 1000
+        with socket.socket() as s, socket.socket(type=socket.SOCK_DGRAM) as u:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", port))
+                u.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------- upstream
@@ -56,14 +70,23 @@ class Upstream:
     /stall/N       declares N, sends half, goes silent
     /gated/N       chunked; the second half waits for self.gate
     /status/S      empty response with that status
-    /echo          the request as JSON"""
+    /hints/N       a 103 with a Link header, then N bytes
+    /upgrade       101, then echoes bytes
+    /echo          the request as JSON
+    /later...      reads the body only once self.gate is set
+    /early/S       that status without reading the body, then closes
+    and self.pages: {path: (header lines, body)}, which honours Range"""
 
     def __init__(self):
         self.sock = socket.create_server(("127.0.0.1", 0), backlog=512)
         self.port = self.sock.getsockname()[1]
         self.gate = threading.Event()
-        self.hits = 0
+        self.hits = 0           # whole requests
+        self.heads = 0
+        self.cut = 0            # requests that ended early
+        self.body_seen = 0      # of the current request
         self.sent = 0
+        self.pages = {}
         self.lock = threading.Lock()
         threading.Thread(target=self.accept, daemon=True).start()
 
@@ -101,12 +124,42 @@ class Upstream:
             k, v = h.decode("latin-1").rstrip("\r\n").split(":", 1)
             hdrs.append((k.lower(), v.strip()))
         d = dict(hdrs)
-        body = b""
+        with self.lock:
+            self.heads += 1
+        if uri.startswith("/early/"):
+            c.sendall(f"HTTP/1.1 {uri[7:10]} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".encode())
+            c.shutdown(socket.SHUT_WR)
+            time.sleep(0.3)
+            return False
+        if uri.startswith("/later"):
+            self.gate.wait(20)
+        body, trailers = b"", []
         if "content-length" in d:
-            body = f.read(int(d["content-length"]))
+            while len(body) < int(d["content-length"]):
+                p = f.read1(min(65536, int(d["content-length"]) - len(body)))
+                if not p:
+                    self.cut += 1
+                    return False
+                body += p
+                self.body_seen = len(body)
+        elif "chunked" in d.get("transfer-encoding", ""):
+            parts = []
+            while True:
+                line = f.readline()
+                if not line.endswith(b"\n"):
+                    self.cut += 1
+                    return False
+                if not (size := int(line, 16)):
+                    break
+                parts.append(f.read(size + 2)[:-2])
+                self.body_seen = sum(map(len, parts))
+            body = b"".join(parts)
+            while (t := f.readline()) not in (b"\r\n", b""):
+                trailers.append(t.decode().strip())
         with self.lock:
             self.hits += 1
-        kind, _, arg = uri.split("?")[0].strip("/").partition("/")
+        path = re.sub("^https?://[^/?]*", "", uri).split("?")[0]
+        kind, _, arg = path.strip("/").partition("/")
         n = int(arg) if arg.isdigit() else 0
         head = method == "HEAD"
 
@@ -120,9 +173,35 @@ class Upstream:
                 p = data[i:i + step]
                 yield b"%x\r\n" % len(p) + p + b"\r\n"
 
-        if kind == "echo":
+        if path in self.pages:
+            extra, data = self.pages[path]
+            status, m = "200 OK", re.fullmatch(r"bytes=(\d+)-(\d*)", d.get("range", ""))
+            if m:
+                a, z = int(m[1]), min(int(m[2] or len(data)), len(data) - 1)
+                extra = [*extra, f"Content-Range: bytes {a}-{z}/{len(data)}"]
+                status, data = "206 Partial Content", data[a:z + 1]
+            self.out(c, start(f"Content-Length: {len(data)}", *extra, status=status)
+                     + (b"" if head else data))
+        elif kind == "hints":
+            self.out(c, b"HTTP/1.1 103 Early Hints\r\nLink: </secret.css>; rel=preload\r\n\r\n")
+            time.sleep(0.1)
+            self.out(c, start(f"Content-Length: {n}") + pattern(n))
+        elif kind == "upgrade":
+            self.out(c, b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
+                        b"Upgrade: echo\r\n\r\n")
+            while (b := c.recv(4096)):
+                self.out(c, b)
+            return False
+        elif kind == "sse":
+            self.out(c, start("X-Accel-Buffering: no").replace(b"text/plain", b"text/event-stream")
+                     + b"data: one\n\n")
+            self.gate.wait(20)
+            self.out(c, b"data: two\n\n")
+            return False
+        elif kind == "echo":
             data = json.dumps({"method": method, "uri": uri, "headers": hdrs,
-                               "body": len(body)}).encode()
+                               "body": len(body), "sha": sha(body),
+                               "trailers": trailers}).encode()
             self.out(c, start(f"Content-Length: {len(data)}") + data)
         elif kind == "bytes":
             data = b"" if head else pattern(n)
@@ -202,11 +281,12 @@ class Client:
         if tls:
             self.sock = tls.wrap_socket(self.sock, server_hostname=sni)
         self.buf = b""
+        self.t0 = time.monotonic()
 
     def send(self, uri, method="GET", headers=(), body=b"", version="1.1"):
         h = [f"{method} {uri} HTTP/{version}", "Host: test.example"]
         h += [f"{k}: {v}" for k, v in headers]
-        if body:
+        if body and not any(k.lower() == "transfer-encoding" for k, _ in headers):
             h.append(f"Content-Length: {len(body)}")
         self.t0 = time.monotonic()
         self.sock.sendall("\r\n".join(h).encode() + b"\r\n\r\n" + body)
@@ -249,7 +329,9 @@ class Client:
         if not self.buf and not self.more():
             return None
         t_first = time.monotonic() - self.t0
-        raw = self.until(b"\r\n\r\n")
+        self.interim = []               # raw 1xx heads
+        while (raw := self.until(b"\r\n\r\n")) and raw[9:12] in (b"100", b"102", b"103"):
+            self.interim.append(raw)
         if raw is None:
             return None
         lines = raw.decode("latin-1").split("\r\n")
@@ -292,8 +374,11 @@ class Client:
 # ---------------------------------------------------------------- the stack
 
 class Stack:
+    STOP = signal.SIGUSR1
+
     def __init__(self, tmp, rules=None, flt="", agent=True, tls=None, nbthread=2,
-                 front="", back="", glob="", servers=None, extra="", agent_be="", quic=False):
+                 front="", back="", glob="", servers=None, extra="", agent_be="", quic=False,
+                 agent_cmd=None):
         self.tmp = Path(tmp)
         self.sock = str(self.tmp / "a.sock")
         self.stats_file = self.tmp / "stats.json"
@@ -303,6 +388,8 @@ class Stack:
         self.port = free_port()
         self.tls_port = free_port() if tls else None
         self.rules = rules or {}
+        # another agent than the stub; {sock} and {tmp} are filled in
+        self.agent_cmd = agent_cmd
         if agent:
             self.start_agent()
         bind = f"bind 127.0.0.1:{self.port}\n"
@@ -310,8 +397,7 @@ class Stack:
             bind += f"    bind 127.0.0.1:{self.tls_port} ssl {tls}\n"
         if quic:                        # same port number, over UDP
             bind += f"    bind quic4@127.0.0.1:{self.tls_port} ssl {tls} alpn h3\n"
-        self.cfg = self.tmp / "haproxy.cfg"
-        self.cfg.write_text(f"""
+        self.launch(HAPROXY, "-db", "-f", self.write(f"""
 global
     log stderr format raw local0
     nbthread {nbthread}
@@ -339,11 +425,17 @@ backend agents
     timeout server 5s
     {agent_be}
     {servers or f"server a1 unix@{self.sock}"}
-""")
+"""))
+
+    def write(self, text):
+        cfg = self.tmp / "server.cfg"
+        cfg.write_text(text)
+        return str(cfg)
+
+    def launch(self, *cmd):
         self.logf = open(self.log, "wb")
-        self.proc = subprocess.Popen([HAPROXY, "-db", "-f", str(self.cfg)],
-                                     stdout=self.logf, stderr=subprocess.STDOUT)
-        wait_for(self.listening, 20, "haproxy to listen")
+        self.proc = subprocess.Popen(cmd, stdout=self.logf, stderr=subprocess.STDOUT)
+        wait_for(self.listening, 20, "the server to listen")
 
     def listening(self):
         if self.proc.poll() is not None:
@@ -359,9 +451,11 @@ backend agents
         rules.write_text(json.dumps(self.rules))
         if os.path.exists(self.sock):
             os.unlink(self.sock)
+        stub = [sys.executable, HARNESS + "/stub_agent.py", "--listen", "unix:{sock}",
+                "--rules", str(rules), "--stats", str(self.stats_file)]
         self.agent = subprocess.Popen(
-            [sys.executable, HARNESS + "/stub_agent.py", "--listen", "unix:" + self.sock,
-             "--rules", str(rules), "--stats", str(self.stats_file)],
+            [str(x).replace("{sock}", self.sock).replace("{tmp}", str(self.tmp))
+             for x in self.agent_cmd or stub],
             stdout=open(self.tmp / "agent.log", "ab"), stderr=subprocess.STDOUT,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         wait_for(lambda: os.path.exists(self.sock), 10, "the agent to listen")
@@ -412,7 +506,7 @@ backend agents
         code = None
         try:
             if self.proc and self.proc.poll() is None:
-                self.proc.send_signal(signal.SIGUSR1)
+                self.proc.send_signal(self.STOP)
                 try:
                     code = self.proc.wait(12)
                 except subprocess.TimeoutExpired:
@@ -428,7 +522,7 @@ backend agents
             self.up.close()
             self.logf.close()
         log = self.logs()
-        assert code == 0, f"haproxy ended with {code}\n{log[-6000:]}"
+        assert code == 0, f"the server ended with {code}\n{log[-6000:]}"
         for bad in ("AddressSanitizer", "runtime error:", "LeakSanitizer", "FATAL: bug"):
             assert bad not in log, log[-8000:]
         try:
@@ -437,7 +531,8 @@ backend agents
             return
         assert s["fid_gaps"] == [], s["fid_gaps"]
         # a BODY frame may cross an early verdict, but only then
-        early = any(r.get("behavior", {}).get("early") for r in self.rules.get("res_rules", []))
+        early = any(r.get("behavior", {}).get("early")
+                    for k in ("rules", "res_rules") for r in self.rules.get(k, []))
         assert early or s["orphan_bodies"] == 0, "BODY frames after the end of their stream"
 
 

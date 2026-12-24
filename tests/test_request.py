@@ -19,6 +19,21 @@ def test_allow(stack):
     assert hello["version"] == 2 and hello["engine-id"].startswith("haproxy/3.5")
 
 
+@pytest.mark.parametrize("target,host,want", [
+    ("/", "Shop.Example:8443", "shop.example"), ("/", "shop.example.", "shop.example"),
+    ("/", "[2001:DB8::1]:80", "[2001:db8::1]"), ("/", "[2001:db8::1]", "[2001:db8::1]"),
+    ("http://Abs.Example:81/x", "Abs.Example:81", "abs.example")])
+def test_host_is_normalised(stack, target, host, want):
+    s = stack()
+    c = s.client()
+    c.sock.sendall(f"GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+    c.t0 = 0
+    assert c.recv().status == 404
+    c.close()
+    kv = s.stats(lambda st: st["notifies"] == 1)["last_request"]
+    assert kv["host"] == want and ["host", host] in kv["headers"]
+
+
 def test_deny_with_page(stack):
     s = stack(rules={"rules": [{
         "match": {"uri_contains": "/admin"},
@@ -82,11 +97,8 @@ def test_body_is_declared_uninspected(stack):
     assert kv["body-truncated"] is True and kv["body-len"] == 50000
 
 
-@pytest.mark.parametrize("field", [
-    {"req_body": "x"}, {"req_uri": "/y"}, {"req_args": "a=b"}, {"res_body": "x"},
-    {"body_stream": 1}])
-def test_unsupported_edits_never_pass(stack, field):
-    s = stack(rules={"default": {"action": "allow", **field}}, flt="fail open")
+def test_unsupported_edit_never_passes(stack):
+    s = stack(rules={"default": {"action": "allow", "res_body": "x"}}, flt="fail open")
     assert s.get("/echo").status == 503
     assert s.up.hits == 0 and "is not supported" in s.logs()
 

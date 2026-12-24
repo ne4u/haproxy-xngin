@@ -1,0 +1,196 @@
+"""fp.c on its own, against nginx-xngin's reference implementations."""
+import ctypes as C
+import os
+import random
+import struct
+import subprocess
+
+import pytest
+
+import lab
+import fp_oracle
+import h2fp
+import ja4h
+import ja4t
+import xnap
+
+SRC = lab.ROOT / "build/src/haproxy-3.5.2"
+H2_SETTINGS, H2_WU, H2_PRIO, H2_PSEUDO, H3_SETTINGS, H3_CTRL, H3_UNI, H3_HEADERS = range(1, 9)
+CUT = 0x80
+
+
+class Str(C.Structure):
+    _fields_ = [("p", C.c_void_p), ("n", C.c_size_t)]
+
+
+class Buf(C.Structure):
+    _fields_ = [("p", C.c_void_p), ("n", C.c_size_t), ("size", C.c_size_t), ("err", C.c_int)]
+
+
+@pytest.fixture(scope="module")
+def lib(tmp_path_factory):
+    so = tmp_path_factory.mktemp("c") / "x.so"
+    if "LD_PRELOAD" in os.environ:      # the sanitizer's runtime cannot vfork
+        subprocess._USE_VFORK = False
+    subprocess.run(["gcc", "-O1", "-g", "-Wall", "-Wextra", "-shared", "-fPIC", "-o", so,
+                    *os.environ.get("XNGIN_CFLAGS", "").split(), "-Werror", "-I", lab.ROOT / "addon",
+                    "-isystem", SRC / "include", lab.ROOT / "addon/fp.c", lab.ROOT / "addon/xnap.c",
+                    "-Wno-all", "-Wno-extra", SRC / "src/hpack-huff.c", "-lcrypto"], check=True,
+                   env={k: v for k, v in os.environ.items() if k != "LD_PRELOAD"})
+    return C.CDLL(str(so))
+
+
+def exact(data):
+    # an exact-size copy, so that a read past the end is one for real
+    buf = (C.c_char * max(len(data), 1)).from_buffer_copy(data or b"\0")
+    return buf, Str(C.addressof(buf), len(data))
+
+
+def record(*items):
+    out = b""
+    for item, data in items:
+        out += bytes([item]) + struct.pack(">H", len(data)) + data
+    return out
+
+
+def render(L, fn, rec):
+    keep, s = exact(rec)
+    out = Buf()
+    ok = getattr(L, fn)(s, C.byref(out))
+    txt = C.string_at(out.p, out.n).decode() if ok else None
+    L.xbuf_free(C.byref(out))
+    return txt
+
+
+def kvl(headers):
+    out = b""
+    for k, v in headers:
+        out += xnap.enc_varint(len(k)) + k.encode() + bytes([xnap.VT_STR]) + xnap.enc_varint(len(v)) + v.encode("latin-1")
+    return out
+
+
+def c_ja4h(L, method, vsn, headers):
+    k1, m = exact(method.encode())
+    k2, h = exact(kvl(headers))
+    out = C.create_string_buffer(52)
+    assert L.xngin_ja4h(m, vsn // 1000, vsn % 1000, h, out) == 1
+    return out.value.decode()
+
+
+def c_ja4t(L, pkt):
+    keep, s = exact(pkt)
+    out = C.create_string_buffer(256)
+    return out.value.decode() if L.xngin_ja4t(C.c_void_p(s.p), C.c_size_t(s.n), out) else None
+
+
+def test_ja4h_samples(lib):
+    rnd = random.Random(1)
+    pool = [("user-agent", "x"), ("accept", "*/*"), ("cookie", "b=2; a=1;c; ;=x"), ("cookie", "a-b=1; a=3"),
+            ("referer", "http://r/"), ("accept-language", "en-US,en;q=0.9"), ("accept-language", "de"),
+            ("accept-language", "*"), ("accept-language", ""), ("x-y", ""), ("cookie", ""),
+            ("accept-language", "x\xe9"), ("accept-language", " -f")]
+    for method in [*ja4h.METHOD_CODES, "BREW", "get"]:
+        for _ in range(12):
+            h = [rnd.choice(pool) for _ in range(rnd.randrange(8))]
+            assert c_ja4h(lib, method, 1001, h) == ja4h.compute_ja4h(method, 1001, h)[0], (method, h)
+    many = [(f"h{i}", "v") for i in range(120)]
+    assert c_ja4h(lib, "GET", 1000, many) == ja4h.compute_ja4h("GET", 1000, many)[0]
+    # HTTP/2 and 3: made of :authority, in HAProxy the first, in Angie the last
+    for h in ([], [("accept", "*/*"), ("x-b", "1")]):
+        for vsn in (2000, 3000):
+            want = ja4h.compute_ja4h("GET", vsn, [*h, ("host", "a")])[0]
+            assert c_ja4h(lib, "GET", vsn, [("host", "a"), *h]) == want
+
+
+def test_ja4t_samples(lib):
+    opts = [b"", b"\x02\x04\x05\xb4", b"\x02\x04\x05\xb4\x01\x03\x03\x07\x04\x02",
+            b"\x02\x04\x05\xb4\x04\x02\x08\x0a" + b"\0" * 8 + b"\x01\x03\x03\x07",
+            b"\x02\x04\x05\xb4\x00\x03\x03\x07", b"\x03\x03\x00", b"\x01" * 40, b"\x02\x04\x00\x05",
+            b"\xfe\x04\x01\x02\x02\x04\x05\xb4"]
+    for o in opts:
+        for kw in ({}, {"v6": True}, {"v6": True, "ext_headers": b"\x06\x00" + b"\0" * 6, "first_nxt": 0}):
+            pkt = ja4t.mk_syn(win=64240, options=o, **kw)
+            assert c_ja4t(lib, pkt) == ja4t.compute_ja4t(pkt), (o, kw)
+            for n in range(len(pkt)):
+                c_ja4t(lib, pkt[:n])
+
+
+def h2_items(settings, wu, prios, order):
+    code = {"a": 1, "m": 2, "p": 3, "s": 4}
+    items = [(H2_SETTINGS, b"".join(struct.pack(">HI", i, v) for i, v in settings))]
+    if wu:
+        items.append((H2_WU, struct.pack(">I", wu)))
+    items += [(H2_PRIO, struct.pack(">IIB", sid, ex << 31 | dep, w - 1)) for sid, ex, dep, w in prios]
+    return [*items, (H2_PSEUDO, bytes(code[c] for c in order))]
+
+
+@pytest.mark.parametrize("case", [
+    ([(1, 65536), (4, 6291456), (6, 262144)], 15663105, [], "masp"),
+    ([(3, 100), (0x1a2a, 7), (0x0a0a, 0), (4, 2**32 - 1)], 0, [(3, 0, 0, 201), (5, 1, 3, 1), (7, 0, 0, 256)], "mpas"),
+    ([], 2**31 - 1, [], "ms"), ([], 0, [], "")])
+def test_h2(lib, case):
+    settings, wu, prios, order = case
+    want = h2fp.akamai_fp(settings, wu, prios, list(order))
+    assert render(lib, "xngin_h2fp", record(*h2_items(*case))) == want
+    assert render(lib, "xngin_h2fp", record(*h2_items(*case)[:-1])) is None
+
+
+def field_sections():
+    enc = fp_oracle.enc_string
+    ref = lambda i, v, h: bytes([0x50 | i]) + enc(v, 7, h)
+    lit = lambda n, v, h: bytes([0x20 | enc(n, 3, h)[0]]) + enc(n, 3, h)[1:] + enc(v, 7, h)
+    base = b"\0\0" + bytes([0xd1, 0xd7])
+    return [
+        base + ref(0, b"www.example.com", True) + ref(1, b"/", True),
+        base + ref(0, b"www.example.com", False) + ref(1, b"/", False),
+        base + ref(0, b"www.example.com", True) + ref(1, b"\\\\", False),     # each the shorter way
+        base + ref(0, b"www.example.com", True) + ref(1, b"\\\\", True),
+        base + lit(b"x-a", b"1", True) + lit(b"x-b", b"", False),
+        b"\x05\x82" + bytes([0x80 | 5, 0x10 | 3, 0x40 | 2]) + enc(b"v", 7, False),
+        b"\x00\x03" + lit(b":method", b"GET", False) + lit(b":path", b"/", True) + bytes([0xc0, 0xd6]),
+        b"\x00\x00", base + b"\x51\x81\x00",
+    ]
+
+
+@pytest.mark.parametrize("i", range(9))
+def test_h3(lib, i):
+    fs = field_sections()[i]
+    settings = [(6, 123), (1, 0), (0x21 + 0x1f * 5, 9), (0x33, 2**62 - 1)]
+    vi = fp_oracle.enc_qvarint
+    items = [(H3_UNI, struct.pack(">Q", 0)), (H3_SETTINGS, b"".join(vi(a) + vi(b) for a, b in settings)),
+             (H3_CTRL, struct.pack(">Q", 0xF0700)), (H3_CTRL, struct.pack(">Q", 0x40)),
+             (H3_UNI, struct.pack(">Q", 3)), (H3_UNI, struct.pack(">Q", 2)), (H3_HEADERS, fs)]
+    got = render(lib, "xngin_h3fp", record(*items)).split("|")
+    assert got[0] == fp_oracle.h3_settings_list(settings)
+    assert got[1:3] == ["984832,GREASE", "0,3,2"]
+    assert got[3] == fp_oracle.qpack_summary(fs)
+    assert got[5] == fp_oracle.qpack_huffman(fs)
+    assert render(lib, "xngin_h3fp", record(*items[:-1])) is None
+    assert render(lib, "xngin_h3fp", record(items[-1])) is None
+    cut = render(lib, "xngin_h3fp", record(*items[:-1], (H3_HEADERS | CUT, fs)))
+    assert cut.split("|")[3::2] == ["u", "u"]
+
+
+def test_mutated_records(lib):
+    """whatever the bytes: no read or write out of bounds, bounded output"""
+    rnd = random.Random(7)
+    vi = fp_oracle.enc_qvarint
+    seeds = [record(*h2_items([(3, 100), (0x0a0a, 0)] * 30, 5, [(3, 0, 0, 200)] * 60, "masp"))]
+    seeds += [record((H3_UNI, bytes(8)), (H3_SETTINGS, vi(6) + vi(123)), (H3_CTRL, bytes(8)), (H3_HEADERS, fs))
+              for fs in field_sections()]
+    ours = kvl([("cookie", "a=1; b=2"), ("accept-language", "en"), ("x", "y")])
+    for _ in range(20000):
+        d = bytearray(rnd.choice(seeds))
+        for _ in range(rnd.randrange(1, 6)):
+            d[rnd.randrange(len(d))] = rnd.choice([0, 1, 0x7f, 0x80, 0xff, rnd.randrange(256)])
+        d = bytes(d[:rnd.randrange(len(d) + 1)])
+        for fn in ("xngin_h2fp", "xngin_h3fp"):
+            assert len(render(lib, fn, d) or "") < 2000
+        k = bytearray(ours)
+        k[rnd.randrange(len(k))] = rnd.randrange(256)
+        keep, s = exact(bytes(k))
+        keep2, m = exact(b"GET")
+        lib.xngin_ja4h(m, 1, 1, s, C.create_string_buffer(52))
+        pkt = bytearray(ja4t.mk_syn(options=b"\x02\x04\x05\xb4\x01\x03\x03\x07"))
+        pkt[rnd.randrange(len(pkt))] = rnd.randrange(256)
+        c_ja4t(lib, bytes(pkt))

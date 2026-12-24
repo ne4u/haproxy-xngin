@@ -2,6 +2,7 @@
 # Builds HAProxy with the addon, inside the dev image.
 #   scripts/build.sh          -> build/plain/haproxy
 #   scripts/build.sh asan     -> build/asan/haproxy (ASan + UBSan, BUG_ON checks)
+#   scripts/build.sh stock    -> build/stock/haproxy, without patches/
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -13,9 +14,9 @@ TARBALL=build/dl/haproxy-$VERSION.tar.gz
 SRC=build/src/haproxy-$VERSION
 
 case $VARIANT in
-plain) FLAGS= ;;
+plain|stock) FLAGS= ;;
 asan)  FLAGS='DEBUG="-DDEBUG_STRICT=2 -DDEBUG_MEMORY_POOLS" ARCH_FLAGS="-g -fsanitize=address,undefined -fno-sanitize=alignment,shift,object-size" OPT_CFLAGS=-O1' ;;
-*)     echo "usage: $0 [plain|asan]" >&2; exit 2 ;;
+*)     echo "usage: $0 [plain|asan|stock]" >&2; exit 2 ;;
 esac
 
 docker image inspect $IMAGE >/dev/null 2>&1 || docker build -q -t $IMAGE .
@@ -28,8 +29,19 @@ if [ ! -d "$SRC" ]; then
 	tar xzf "$TARBALL" -C build/src
 fi
 
+# the tree is made again when the patches changed
 OUT=build/$VARIANT
-[ -d "$OUT" ] || cp -R "$SRC" "$OUT"
+PATCHES=
+[ "$VARIANT" = stock ] || PATCHES=$(ls patches/*.patch)
+STAMP=$(cat /dev/null $PATCHES | shasum -a 256)
+if [ "$(cat "$OUT/.patches" 2>/dev/null)" != "$STAMP" ]; then
+	rm -rf "$OUT"
+	cp -R "$SRC" "$OUT"
+	for p in $PATCHES; do
+		patch -s -d "$OUT" -p1 <"$p"
+	done
+	echo "$STAMP" >"$OUT/.patches"
+fi
 rm -rf "$OUT/xngin"
 cp -R addon "$OUT/xngin"
 
