@@ -1,13 +1,17 @@
-/* JA4 of the ClientHello and the bans on it.
+/* JA4 of the ClientHello, the bans on it and "tls-deny".
  *
  * The hello is captured from OpenSSL's message callback, which runs before
  * the ClientHello callback: by the time HAProxy would pick a certificate the
  * JA4 is known, and a banned client gets an alert instead of a handshake.
  */
+#include <netinet/tcp.h>
 #include <string.h>
 
 #include <haproxy/api.h>
+#include <haproxy/clock.h>
+#include <haproxy/connection.h>
 #include <haproxy/errors.h>
+#include <haproxy/filters.h>
 #include <haproxy/listener.h>
 #include <haproxy/openssl-compat.h>
 #include <haproxy/proxy.h>
@@ -20,14 +24,8 @@
 #define XNGIN_NO_TLS_INSPECT
 #endif
 
-struct hello {
-	char ja4[XNGIN_JA4_LEN + 1];    /* empty: it did not parse */
-	size_t len;
-	uint8_t raw[VAR_ARRAY];
-};
-
-static int hello_idx = -1;      /* struct hello of an SSL */
-static int inspect_idx = -1;    /* set on the SSL_CTX of an inspected bind */
+static int hello_idx = -1;      /* struct xngin_hello of an SSL */
+static int inspect_idx = -1;    /* the proxy, on the SSL_CTX of an inspected bind */
 
 #ifndef XNGIN_NO_TLS_INSPECT
 
@@ -37,29 +35,91 @@ static void hello_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad, int idx,
 	free(ptr);
 }
 
+/* The filters of <px>, the frontend of a client. Those of the backends are not
+ * known yet during the handshake.
+ */
+static int px_shows(const struct proxy *px)
+{
+	struct flt_conf *f;
+
+	list_for_each_entry(f, &px->filter_configs, list)
+		if (f->id == xngin_id && ((struct xngin_conf *)f->conf)->tls_inspect)
+			return 1;
+	return 0;
+}
+
+static int px_refuses(const struct proxy *px, const char *ja4)
+{
+	const struct xngin_conf *conf;
+	struct flt_conf *f;
+	int i;
+
+	list_for_each_entry(f, &px->filter_configs, list) {
+		if (f->id != xngin_id)
+			continue;
+		conf = f->conf;
+		if (conf->tls_deny && xstr_in_list(xstr2(conf->tls_deny, strlen(conf->tls_deny)),
+		                                   xstr2(ja4, strlen(ja4))))
+			return 1;
+		for (i = 0; i < conf->nb_steps; i++)
+			if (xngin_banned(conf->steps[i].grp, XNGIN_BAN_JA4, ja4))
+				return 1;
+	}
+	return 0;
+}
+
+/* The round trip as the kernel measured it; over QUIC, the time the client
+ * took to complete the handshake.
+ */
+static int64_t round_trip(SSL *ssl, const struct xngin_hello *h)
+{
+#if defined(TCP_INFO) && defined(__linux__)
+	struct connection *conn = SSL_get_ex_data(ssl, ssl_app_data_index);
+	struct tcp_info info;
+	socklen_t len = sizeof(info);
+
+	if (!h->quic && conn_fd(conn) >= 0 &&
+	    getsockopt(conn_fd(conn), IPPROTO_TCP, TCP_INFO, &info, &len) == 0)
+		return info.tcpi_rtt;
+#endif
+	return now_mono_time() / 1000 - h->since;
+}
+
 /* sees every TLS message of the process; keeps the first ClientHello of the
- * connections accepted by an inspected bind line
+ * connections accepted by an inspected bind line, and notes the end of their
+ * handshake
  */
 static void hello_capture(int write_p, int version, int content_type,
                           const void *buf, size_t len, SSL *ssl)
 {
 	const uint8_t *msg = buf;
-	struct hello *h;
+	struct xngin_hello *h;
+	const struct proxy *px;
 
-	if (write_p || content_type != SSL3_RT_HANDSHAKE || len < 4 ||
-	    msg[0] != SSL3_MT_CLIENT_HELLO || !SSL_is_server(ssl))
+	if (write_p || content_type != SSL3_RT_HANDSHAKE || len < 4 || !SSL_is_server(ssl) ||
+	    (msg[0] != SSL3_MT_CLIENT_HELLO && msg[0] != SSL3_MT_FINISHED))
 		return;
-	if (!SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), inspect_idx) ||
-	    SSL_get_ex_data(ssl, hello_idx))
+	h = SSL_get_ex_data(ssl, hello_idx);
+	if (msg[0] == SSL3_MT_FINISHED) {
+		if (h && h->rtt < 0)
+			h->rtt = round_trip(ssl, h);
+		return;
+	}
+	px = SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), inspect_idx);
+	if (!px || h)
 		return;
 
-	h = malloc(sizeof(*h) + len);
+	h = calloc(1, sizeof(*h) + len);
 	if (!h)
 		return;
 	h->len = len;
+	h->rtt = -1;
+	h->since = now_mono_time() / 1000;
+	h->shown = px_shows(px);
+	h->quic = SSL_get_ex_data(ssl, ssl_app_data_index) == NULL;
 	memcpy(h->raw, msg, len);
-	if (!xngin_ja4(h->raw, len, SSL_get_ex_data(ssl, ssl_app_data_index) ? 't' : 'q', h->ja4))
-		h->ja4[0] = 0;
+	if (!xngin_ja4(h->raw, len, h->quic ? 'q' : 't', h->ja4, h->ja4one))
+		h->ja4[0] = h->ja4one[0] = 0;
 	if (!SSL_set_ex_data(ssl, hello_idx, h))
 		free(h);
 }
@@ -67,9 +127,10 @@ static void hello_capture(int write_p, int version, int content_type,
 /* stands in front of HAProxy's own callback, which selects the certificate */
 static int hello_check(SSL *ssl, int *al, void *arg)
 {
-	struct hello *h = SSL_get_ex_data(ssl, hello_idx);
+	const struct proxy *px = SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), inspect_idx);
+	struct xngin_hello *h = SSL_get_ex_data(ssl, hello_idx);
 
-	if (h && xngin_banned(XNGIN_BAN_JA4, h->ja4)) {
+	if (h && px && h->ja4[0] && px_refuses(px, h->ja4)) {
 		*al = SSL_AD_ACCESS_DENIED;
 		return SSL_CLIENT_HELLO_ERROR;
 	}
@@ -84,7 +145,8 @@ int xngin_tls_check(struct xngin_conf *conf, char **err)
 	list_for_each_entry(bc, &conf->px->conf.bind, by_fe)
 		if (bc->options & BC_O_USE_SSL)
 			return 1;
-	memprintf(err, "'tls-inspect' has no effect: no 'ssl' bind line in this proxy");
+	memprintf(err, "'%s' has no effect: no 'ssl' bind line in this proxy",
+	          conf->tls_inspect ? "tls-inspect" : "tls-deny");
 	return 0;
 }
 
@@ -106,7 +168,7 @@ int xngin_tls_enable(struct xngin_conf *conf, char **err)
 	list_for_each_entry(bc, &conf->px->conf.bind, by_fe) {
 		if (!bc->initial_ctx)
 			continue;
-		if (!SSL_CTX_set_ex_data(bc->initial_ctx, inspect_idx, conf)) {
+		if (!SSL_CTX_set_ex_data(bc->initial_ctx, inspect_idx, conf->px)) {
 			memprintf(err, "out of memory");
 			return 0;
 		}
@@ -114,38 +176,23 @@ int xngin_tls_enable(struct xngin_conf *conf, char **err)
 		found = 1;
 	}
 	if (!found)
-		memprintf(err, "'tls-inspect' found no TLS context to hook into");
+		memprintf(err, "'tls-inspect' and 'tls-deny' found no TLS context to hook into");
 	return found;
 }
 
-static struct hello *conn_hello(struct connection *conn)
+/* the client's ClientHello, or NULL */
+const struct xngin_hello *xngin_tls_hello(struct connection *conn)
 {
 	SSL *ssl = conn && hello_idx >= 0 ? ssl_sock_get_ssl_object(conn) : NULL;
 
 	return ssl ? SSL_get_ex_data(ssl, hello_idx) : NULL;
 }
 
-/* the client's JA4, or NULL */
-const char *xngin_tls_ja4(struct connection *conn)
-{
-	struct hello *h = conn_hello(conn);
-
-	return h && h->ja4[0] ? h->ja4 : NULL;
-}
-
-/* the raw ClientHello; its <p> is NULL when there is none */
-struct xstr xngin_tls_hello(struct connection *conn)
-{
-	struct hello *h = conn_hello(conn);
-
-	return h ? xstr2(h->raw, h->len) : xstr2(NULL, 0);
-}
-
 #else
 
 int xngin_tls_check(struct xngin_conf *conf, char **err)
 {
-	memprintf(err, "'tls-inspect' needs OpenSSL's ClientHello callback, which this build has not");
+	memprintf(err, "'tls-inspect' and 'tls-deny' need OpenSSL's ClientHello callback, which this build has not");
 	return 0;
 }
 
@@ -154,14 +201,9 @@ int xngin_tls_enable(struct xngin_conf *conf, char **err)
 	return xngin_tls_check(conf, err);
 }
 
-const char *xngin_tls_ja4(struct connection *conn)
+const struct xngin_hello *xngin_tls_hello(struct connection *conn)
 {
 	return NULL;
-}
-
-struct xstr xngin_tls_hello(struct connection *conn)
-{
-	return xstr2(NULL, 0);
 }
 
 #endif

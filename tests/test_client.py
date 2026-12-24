@@ -160,6 +160,13 @@ def test_h3_fingerprint(stack, certs):
     assert "ja4t" not in got and "h2-fp" not in got and got["ja4h"].startswith("ge30nn")
 
 
+def test_h3_ja4h_with_and_without_host(stack, certs):
+    got = [kv(s, 1)["ja4h"] for s in (stack(flt=f, tls=f"crt {certs}/0.pem", quic=True)
+                                      for f in ("ja4h-inspect", "ja4h-inspect ja4h-h3-host"))
+           if curl(s, "--http3-only") == "3 200"]
+    assert int(got[1][6:8]) == int(got[0][6:8]) + 1 and got[0][8:12] == got[1][8:12]
+
+
 # ---- bans
 
 def ban(uri, **op):
@@ -167,40 +174,38 @@ def ban(uri, **op):
 
 
 def test_ban_ip(stack):
-    s = stack(rules={"rules": [ban("/hour", ip="127.0.0.2", ttl=3600), ban("/two", ip="127.0.0.2", ttl=2),
-                               ban("/lift", ip="::ffff:127.0.0.2", ttl=0),
-                               ban("/default", ip="127.0.0.2"),
-                               ban("/mapped", ip="::ffff:127.0.0.2", ttl=60),
+    s = stack(rules={"rules": [ban("/two", ip="127.0.0.2", ttl=2), ban("/long", ip="127.0.0.2", ttl=5),
+                               ban("/zero", ip="::ffff:127.0.0.2", ttl=0),
+                               ban("/default", ip="127.0.0.3"),
+                               ban("/mapped", ip="::ffff:127.0.0.4", ttl=60),
                                ban("/junk", ip="127.0.0.2x", ttl=60),
                                ban("/six", ip="2001:db8::1", ttl=60),
-                               ban("/raw", raw_kv_hex="026970077f00000203" + "74746c0578")]},
+                               ban("/raw", raw_kv_hex="026970077f00000503" + "74746c0578")]},
               front="http-request set-header X-Up 1")
 
-    def victim(uri="/echo"):
+    def victim(uri="/echo", src="127.0.0.2"):
         c = lab.Client.__new__(lab.Client)
-        c.sock = socket.create_connection(("127.0.0.1", s.port), 5, source_address=("127.0.0.2", 0))
+        c.sock = socket.create_connection(("127.0.0.1", s.port), 5, source_address=(src, 0))
         c.buf = b""
         return c.get(uri)
 
-    def when(status):
-        wait_for(lambda: victim().status == status, what=f"a {status}")
+    def when(status, src="127.0.0.2"):
+        wait_for(lambda: victim(src=src).status == status, what=f"a {status}")
 
     keep = lab.Client.__new__(lab.Client)
     keep.sock = socket.create_connection(("127.0.0.1", s.port), 5, source_address=("127.0.0.2", 0))
     keep.buf = b""
     assert keep.get("/echo").status == 200
-    for uri in ("/junk", "/six"):
+    for uri in ("/junk", "/six", "/zero"):
         assert s.get(uri).status == 404
     time.sleep(0.2)
     assert victim().status == 200
-    for uri in ("/hour", "/default", "/mapped", "/raw"):
+    for uri, src in (("/default", "127.0.0.3"), ("/mapped", "127.0.0.4"), ("/raw", "127.0.0.5")):
         s.get(uri)
-        when(403)
-        assert s.get("/echo").status == 200     # nobody else
+        when(403, src)
+        assert s.get("/echo").status == 200 and victim().status == 200      # nobody else
         n = s.stats()["notifies"]
-        assert victim().status == 403 and s.stats(lambda st: st["notifies"] >= n)["notifies"] == n
-        s.get("/lift")
-        when(200)
+        assert victim(src=src).status == 403 and s.stats(lambda st: st["notifies"] >= n)["notifies"] == n
     s.get("/two")
     when(403)
     r = keep.get("/echo")               # a connection it had already
@@ -208,6 +213,16 @@ def test_ban_ip(stack):
     t0 = time.monotonic()
     when(200)
     assert time.monotonic() - t0 < 4
+    # a second ban only makes it longer, one of 0 seconds changes nothing
+    s.get("/long")
+    when(403)
+    t0 = time.monotonic()
+    s.get("/two")
+    s.get("/zero")
+    time.sleep(2.6)
+    assert victim().status == 403
+    when(200)
+    assert time.monotonic() - t0 < 7
 
 
 def test_ban_ops_that_are_dropped(stack):

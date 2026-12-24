@@ -1,7 +1,9 @@
-/* "filter xngin": asks an XNAP agent about each request and response.
+/* "filter xngin": asks XNAP agents about each request and response.
  *
  * Request: the NOTIFY goes out before the frontend's http-request rules run
  * (so they can use the variables the agent sets) and the stream waits there.
+ * With several agents, each is asked once the one before has allowed the
+ * request, and is shown what that one made of it.
  *
  * A request body, when held, is moved out of the channel into our own memory
  * while it arrives and goes to the agent as it does. After an "allow" it is
@@ -42,7 +44,7 @@
 
 #include "xngin.h"
 
-static const char *xngin_id = "xngin filter";
+const char *xngin_id = "xngin filter";
 
 #define TAP_TIME        10000   /* ms after which a copy is cut */
 
@@ -68,14 +70,28 @@ struct body {
 };
 
 struct xngin_ctx {
-	struct xngin_xstream req, res;
-	struct xnap_verdict req_v;      /* points into req.verdict */
+	struct xngin_xstream req, res;  /* of the agent asked now */
+	int step;                       /* which of the request's agents that is */
+	int retried;                    /* it is the second one asked in its place */
+	int res_retried;
+	int begun, passed;              /* the request's inspection */
+	struct xngin_xstream bg;        /* of an agent that is not waited for */
+	struct xbuf kept[XNGIN_MAX_STEPS]; /* verdicts with something for the response */
+	int nb_kept;
+	struct xbuf cache_key;
+	int cached;                     /* the verdict comes from the cache */
+	int drain;                      /* and allows a body whose size is not known */
 	char id[33];                    /* request-id */
 	struct xbuf uri;                /* as the client sent it */
 	struct xbuf req_hdrs;           /* likewise, as KV entries; only for a hold */
+	struct xbuf ja4h_hdrs;          /* likewise, all of them; only for JA4H */
+	int ranged;                     /* the server got the client's Range */
 	int continued;                  /* we answered "Expect: 100-continue" */
 	int clash;                      /* another xngin filter holds the same bodies */
 	struct body req_body, res_body;
+	int replaced;                   /* the request's is an agent's */
+	int res_replace;                /* and the response's shall be */
+	int res_counted;
 	struct xbuf vars;               /* the request's, as KV entries */
 	struct xbuf page;               /* rest of a reply that did not fit a buffer */
 	size_t page_pos;                /* part of <page> sent */
@@ -257,12 +273,82 @@ static void set_vars(struct stream *s, struct xstr vars)
 	}
 }
 
+/* sets txn.xngin.<name>; a NULL <p> removes it */
+static void set_var(struct stream *s, const char *name, struct xstr v)
+{
+	struct sample smp;
+	char var[64];
+	int n = snprintf(var, sizeof(var), "txn.xngin.%s", name);
+
+	memset(&smp, 0, sizeof(smp));
+	smp_set_owner(&smp, s->be, s->sess, s, SMP_OPT_FINAL);
+	if (!v.p) {
+		vars_unset_by_name_ifexist(var, n, &smp);
+		return;
+	}
+	smp.flags = SMP_F_CONST;
+	smp.data.type = SMP_T_STR;
+	smp.data.u.str = b_make((char *)v.p, v.n, 0, v.n);
+	vars_set_by_name(var, n, &smp);
+}
+
+static void set_var_txt(struct stream *s, const char *name, const char *txt)
+{
+	set_var(s, name, xstr2(txt, txt ? strlen(txt) : 0));
+}
+
+/* The verdict as variables, for logs and rules. The agent's own ones come last
+ * and win. <xs> is NULL when no agent was asked.
+ */
+static void note_verdict(struct stream *s, const struct xngin_xstream *xs, const struct xnap_verdict *v)
+{
+	static const char *const actions[] = {
+		[XNAP_ACT_ALLOW] = "allow", [XNAP_ACT_DENY] = "deny", [XNAP_ACT_REDIRECT] = "redirect",
+	};
+	char num[24];
+
+	set_var_txt(s, "action", actions[v->action]);
+	set_var(s, "reason", v->reason);
+	snprintf(num, sizeof(num), "%lld", (long long)v->score);
+	set_var_txt(s, "score", v->has_score ? num : NULL);
+	if (xs) {
+		set_var_txt(s, "agent", xs->agent);
+		snprintf(num, sizeof(num), "%u", xs->rtt_us);
+		set_var_txt(s, "agent_rtt_us", num);
+	}
+	set_vars(s, v->vars);
+}
+
+static void count_verdict(struct xngin_group *grp, const struct xnap_verdict *v)
+{
+	if (v->action == XNAP_ACT_ALLOW)
+		GRP_INC(grp, allowed);
+	else if (v->action == XNAP_ACT_DENY)
+		GRP_INC(grp, denied);
+	else if (v->action == XNAP_ACT_REDIRECT)
+		GRP_INC(grp, redirected);
+}
+
+/* what the verdicts on the request have for the response; 0 when it does not fit */
+static int edit_response(const struct xngin_ctx *ctx, struct htx *htx, enum edit mode)
+{
+	struct xnap_verdict v;
+	int i;
+
+	for (i = 0; i < ctx->nb_kept; i++)
+		if (xnap_verdict_get(xstr2(ctx->kept[i].p, ctx->kept[i].n), &v) >= 0 &&
+		    !edit_headers(htx, v.res_hdr_set, v.res_hdr_unset, mode))
+			return 0;
+	return 1;
+}
+
 /************************** answers **************************/
 
 /* Returns how much of <body> is in the reply, or -1 when not even the headers
- * fit. The usual reserve stays free, for what "http-after-response" adds.
+ * fit. The usual reserve stays free, for what "http-after-response" adds. With
+ * <v>, a verdict, its edits are made, and those of the agents asked before.
  */
-static ssize_t reply_htx(struct stream *s, int status, struct xstr body, struct xstr ctype,
+static ssize_t reply_htx(const struct xngin_ctx *ctx, struct stream *s, int status, struct xstr body, struct xstr ctype,
                          struct xstr location, const struct xnap_verdict *v)
 {
 	struct channel *res = &s->res;
@@ -291,6 +377,8 @@ static ssize_t reply_htx(struct stream *s, int status, struct xstr body, struct 
 	if (location.p)
 		ok = ok && htx_add_header(htx, ist("location"), x2ist(location));
 	ok = ok && htx_add_endof(htx, HTX_BLK_EOH);
+	if (v && ctx && !ctx->passed)
+		ok = ok && edit_response(ctx, htx, body.n ? EDIT_RES : EDIT_BARE);
 	if (v)
 		ok = ok && edit_headers(htx, v->res_hdr_set, v->res_hdr_unset, body.n ? EDIT_RES : EDIT_BARE);
 	if (ok && body.n) {
@@ -324,7 +412,7 @@ static int reply(struct xngin_ctx *ctx, struct stream *s, int status, struct xst
 	if (!(s->flags & SF_ERR_MASK))
 		s->flags |= SF_ERR_PRXCOND;
 
-	put = reply_htx(s, status, body, ctype, location, v);
+	put = reply_htx(ctx, s, status, body, ctype, location, v);
 	if (put >= 0 && (size_t)put < body.n && txn->meth != HTTP_METH_HEAD) {
 		ctx->page_pos = 0;
 		xbuf_put(&ctx->page, body.p + put, body.n - put);
@@ -334,7 +422,7 @@ static int reply(struct xngin_ctx *ctx, struct stream *s, int status, struct xst
 	if (put < 0) {
 		send_log(s->sess->fe, LOG_WARNING,
 		         "xngin: headers of the %d reply do not fit in a buffer, sent without them\n", status);
-		if (reply_htx(s, status, none, none, location, NULL) < 0)
+		if (reply_htx(ctx, s, status, none, none, location, NULL) < 0)
 			return DO_REPLIED;
 	}
 	if (!http_forward_proxy_resp(s, 1)) {
@@ -343,7 +431,7 @@ static int reply(struct xngin_ctx *ctx, struct stream *s, int status, struct xst
 			ctx->page.n = 0;
 		txn->status = 500;
 		txn->flags |= TX_CONST_REPLY;
-		if (reply_htx(s, 500, none, none, none, NULL) >= 0)
+		if (reply_htx(ctx, s, 500, none, none, none, NULL) >= 0)
 			http_forward_proxy_resp(s, 1);
 		return DO_REPLIED;
 	}
@@ -403,11 +491,14 @@ static int reply_status(struct stream *s, int status)
 	return reply(NULL, s, status, none, none, none, NULL);
 }
 
-static int fail_policy(struct xngin_conf *conf, struct stream *s, const char *why)
+/* <err>: for txn.xngin.error, as nginx-xngin has it */
+static int fail_policy(const struct xngin_conf *conf, const struct xngin_step *st, struct stream *s,
+                       const char *err, const char *why)
 {
-	send_log(conf->px, LOG_WARNING, "xngin: %s, %s\n", why,
-	         conf->fail_open ? "passing" : "answering 503");
-	return conf->fail_open ? DO_PASS : reply_status(s, 503);
+	set_var_txt(s, "error", err);
+	send_log(conf->px, LOG_WARNING, "xngin: %s (%s), %s\n", why, st->grp->name,
+	         st->fail_open ? "passing" : "answering 503");
+	return st->fail_open ? DO_PASS : reply_status(s, 503);
 }
 
 /* deny and redirect, for both directions */
@@ -429,14 +520,15 @@ static int reply_verdict(struct xngin_ctx *ctx, struct stream *s, const struct x
 /* No usable answer: "fail" decides, unless the agent had. A deny whose page got
  * lost is a deny. A message whose replacement got lost was not to pass.
  */
-static int failed(struct xngin_conf *conf, struct xngin_ctx *ctx, struct xngin_xstream *xs,
-                  struct stream *s, const char *why)
+static int failed(const struct xngin_conf *conf, const struct xngin_step *st, struct xngin_ctx *ctx,
+                  struct xngin_xstream *xs, struct stream *s, const char *err, const char *why)
 {
 	struct xnap_verdict v;
 
 	if (!xs->committed || xnap_verdict_get(xstr2(xs->verdict.p, xs->verdict.n), &v) < 0)
-		return fail_policy(conf, s, why);
-	set_vars(s, v.vars);
+		return fail_policy(conf, st, s, err, why);
+	note_verdict(s, xs, &v);
+	set_var_txt(s, "error", err);
 	if (v.action == XNAP_ACT_DENY) {
 		send_log(conf->px, LOG_WARNING, "xngin: %s, answering without the agent's page\n", why);
 		v.body = xstr2(NULL, 0);
@@ -444,6 +536,25 @@ static int failed(struct xngin_conf *conf, struct xngin_ctx *ctx, struct xngin_x
 	}
 	send_log(conf->px, LOG_WARNING, "xngin: %s with a replacement body due, answering 503\n", why);
 	return reply_status(s, 503);
+}
+
+/* Sends a stream that failed a second time, if another agent may still answer
+ * it: all of the message has to be here, and no part of an answer.
+ */
+static int retry(const struct xngin_step *st, struct xngin_xstream *xs, struct body *b, int *retried,
+                 struct stream *s, struct channel *chn)
+{
+	if (*retried || xs->committed || !xs->fid || (b->hold == HOLD_WAIT && !b->last_sent))
+		return 0;
+	*retried = 1;
+	xngin_xs_close(xs);
+	xngin_xs_reset(xs);
+	b->sent = b->last_sent = 0;
+	chn->analyse_exp = tick_add(now_ms, st->timeout);
+	if (!xngin_xs_connect(st->grp, xs, s, 1))
+		return 0;
+	GRP_INC(st->grp, retries);
+	return 1;
 }
 
 /* gives a message the length of its new body as its Content-Length */
@@ -470,11 +581,11 @@ static int set_length(struct http_msg *msg, struct htx *htx, size_t len, int is_
 }
 
 /* waits for the rest of a body-stream; 0 once the agent took too long */
-static int stream_due(struct xngin_conf *conf, struct xngin_xstream *xs, struct channel *chn)
+static int stream_due(const struct xngin_step *st, struct xngin_xstream *xs, struct channel *chn)
 {
 	if (xs->progress) {
 		xs->progress = 0;
-		chn->analyse_exp = tick_add(now_ms, conf->timeout);
+		chn->analyse_exp = tick_add(now_ms, st->timeout);
 	}
 	return !tick_is_expired(chn->analyse_exp, now_ms);
 }
@@ -503,21 +614,47 @@ static void put_addr(struct xbuf *b, const char *addr, const char *port,
 		xnap_kv_uint(b, port, XNAP_T_UINT64, get_host_port(ss));
 }
 
-/* <response>: without the two that have a field of their own */
-static void encode_headers(struct xbuf *kvl, const struct htx *htx, int response)
+enum headers {
+	HDRS_REQ,       /* "headers" of a request */
+	HDRS_RES,       /* of a response: without the two that have a field of their own */
+	HDRS_COPY,      /* "req-headers" */
+	HDRS_ALL,       /* for ourselves */
+};
+
+/* headers left out to make a NOTIFY fit */
+struct trim {
+	uint8_t *skip;                  /* one per header of the request */
+	struct xbuf names;
+};
+
+/* may the agent see it? It reads a body by its coding, whatever the filters say */
+static int hdr_pass(const struct xngin_conf *conf, struct ist name, enum headers which)
+{
+	if (which == HDRS_ALL || xnap_hdr_pass(&conf->hdrs, ist2x(name)))
+		return 1;
+	return (which == HDRS_RES || (which == HDRS_REQ && conf->req_hold)) &&
+	       isteq(name, ist("content-encoding"));
+}
+
+static void encode_headers(struct xbuf *kvl, const struct htx *htx, const struct xngin_conf *conf,
+                           enum headers which, const uint8_t *skip)
 {
 	struct htx_blk *blk;
 	struct ist name;
+	size_t i = 0;
 
 	for (blk = htx_get_first_blk(htx); blk; blk = htx_get_next_blk(htx, blk)) {
 		if (htx_get_blk_type(blk) == HTX_BLK_EOH)
 			break;
 		if (htx_get_blk_type(blk) != HTX_BLK_HDR)
 			continue;
-		name = htx_get_blk_name(htx, blk);
-		if (response && (isteq(name, ist("content-type")) || isteq(name, ist("content-length"))))
+		if (skip && skip[i++])
 			continue;
-		xnap_ent_str(kvl, ist2x(name), ist2x(htx_get_blk_value(htx, blk)));
+		name = htx_get_blk_name(htx, blk);
+		if (which == HDRS_RES && (isteq(name, ist("content-type")) || isteq(name, ist("content-length"))))
+			continue;
+		if (hdr_pass(conf, name, which))
+			xnap_ent_str(kvl, ist2x(name), ist2x(htx_get_blk_value(htx, blk)));
 	}
 }
 
@@ -560,22 +697,31 @@ static void put_version(struct xbuf *b, const struct http_msg *msg)
 	xnap_kv_str(b, "http-version", xstr2(vsn, strlen(vsn)));
 }
 
-/* Kept for the response: the request is gone by then, and http-request rules
- * may have rewritten it.
- */
-static void save_request(struct xngin_ctx *ctx, const struct stream *s, int headers)
+/* the request's target without scheme and authority */
+static struct ist get_target(const struct htx *htx)
 {
-	struct htx *htx = htxbuf(&s->req.buf);
 	struct ist uri = htx_sl_req_uri(http_get_stline(htx));
 	struct http_uri_parser parser = http_uri_parser_init(uri);
 	struct ist path = http_parse_path(&parser);
 
-	if (isttest(path))
-		uri = path;
-	ctx->uri.n = ctx->req_hdrs.n = 0;
+	return isttest(path) ? path : uri;
+}
+
+/* Kept for the response: the request is gone by then, and http-request rules
+ * may have rewritten it. So may an agent before the next one is asked, but the
+ * JA4H is that of the client.
+ */
+static int save_request(struct xngin_ctx *ctx, const struct xngin_conf *conf, const struct stream *s)
+{
+	struct htx *htx = htxbuf(&s->req.buf);
+	struct ist uri = get_target(htx);
+
 	xbuf_put(&ctx->uri, uri.ptr, uri.len);
-	if (headers)
-		encode_headers(&ctx->req_hdrs, htx, 0);
+	if (conf->res_hold)
+		encode_headers(&ctx->req_hdrs, htx, conf, HDRS_COPY, NULL);
+	if (conf->ja4h_inspect)
+		encode_headers(&ctx->ja4h_hdrs, htx, conf, HDRS_ALL, NULL);
+	return !ctx->uri.err && !ctx->ja4h_hdrs.err;
 }
 
 /* the host alone: lower case, without port and trailing dot. An absolute
@@ -622,7 +768,7 @@ static void put_msg_name(struct xbuf *b, const char *name)
 }
 
 static void notify_request(struct xbuf *b, const struct xngin_conf *conf, struct stream *s,
-                           struct xngin_ctx *ctx, int with_hello)
+                           struct xngin_ctx *ctx, int slim, const struct trim *trim)
 {
 	struct connection *conn = objt_conn(s->sess->origin);
 	struct http_msg *msg = &s->txn.http->req;
@@ -639,12 +785,16 @@ static void notify_request(struct xbuf *b, const struct xngin_conf *conf, struct
 	xnap_kv_str(b, "scheme", tls ? xstr2("https", 5) : xstr2("http", 4));
 	http_find_header(htx, ist("host"), &hdr, 1);
 	put_host(b, htx_sl_req_uri(sl), hdr.blk ? hdr.value : IST_NULL);
-	xnap_kv_str(b, "uri", xstr2(ctx->uri.p, ctx->uri.n));
+	xnap_kv_str(b, "uri", ist2x(get_target(htx)));
 	put_version(b, msg);
-	encode_headers(&hdrs, htx, 0);
+	encode_headers(&hdrs, htx, conf, HDRS_REQ, trim ? trim->skip : NULL);
 	xnap_kv_kvl(b, "headers", &hdrs);
-	xngin_client_put(b, conf, s, xstr2(hdrs.p, hdrs.n));
 	xbuf_free(&hdrs);
+	if (trim) {
+		xnap_kv_bool(b, "headers-truncated", 1);
+		xnap_kv_str(b, "headers-dropped", xstr2(trim->names.p, trim->names.n));
+	}
+	xngin_client_put(b, conf, s, xstr2(ctx->ja4h_hdrs.p, ctx->ja4h_hdrs.n), slim);
 	put_vars(b, conf, s, ctx, 0);
 	put_addr(b, "src-ip", "src-port", sc_get_src(s->scf) ? sc_src(s->scf) : NULL);
 	put_addr(b, "dst-ip", "dst-port", sc_get_dst(s->scf) ? sc_dst(s->scf) : NULL);
@@ -657,17 +807,6 @@ static void notify_request(struct xbuf *b, const struct xngin_conf *conf, struct
 			xnap_kv_str(b, "sni", xstr2(str, strlen(str)));
 		if (conn_get_alpn(conn, &str, &len) && len)
 			xnap_kv_str(b, "alpn", xstr2(str, len));
-		if ((str = xngin_tls_ja4(conn)))
-			xnap_kv_str(b, "ja4", xstr2(str, strlen(str)));
-		if (with_hello && xngin_tls_hello(conn).p) {
-			struct xstr raw = xngin_tls_hello(conn);
-
-			xbuf_varint(b, 6);
-			xbuf_put(b, "ch-raw", 6);
-			xbuf_put(b, &(uint8_t){ XNAP_T_BIN }, 1);
-			xbuf_varint(b, raw.n);
-			xbuf_put(b, raw.p, raw.n);
-		}
 	}
 
 	if (has_body(s)) {
@@ -675,9 +814,108 @@ static void notify_request(struct xbuf *b, const struct xngin_conf *conf, struct
 
 		if (clen >= 0)
 			xnap_kv_uint(b, "body-len", XNAP_T_UINT64, clen);
-		if (ctx->req_body.hold == HOLD_NONE || clen > conf->req_max)
+		if (ctx->req_body.hold == HOLD_NONE || (clen > conf->req_max && !ctx->replaced))
 			xnap_kv_bool(b, "body-truncated", 1);
 	}
+}
+
+struct trim_ent {
+	size_t pos, size;
+	struct ist name;
+};
+
+/* the largest first, those of one size in their order */
+static int trim_cmp(const void *a, const void *b)
+{
+	const struct trim_ent *x = a, *y = b;
+
+	if (x->size != y->size)
+		return x->size > y->size ? -1 : 1;
+	return x->pos < y->pos ? -1 : 1;
+}
+
+/* Leaves out whole headers, one at a time, until the NOTIFY in <b> fits <max>;
+ * but none that the agent needs to read a body. Returns 0 when it never does.
+ */
+static int trim_notify(struct xbuf *b, const struct xngin_conf *conf, struct stream *s,
+                       struct xngin_ctx *ctx, size_t max)
+{
+	static const char *const needed[] = {
+		"content-encoding", "content-type", "content-length", "transfer-encoding",
+	};
+	struct htx *htx = htxbuf(&s->req.buf);
+	int nb = htx_nbblks(htx), n = 0, i, ok = 0;
+	struct trim trim = { .skip = calloc(nb, 1) };
+	struct trim_ent *ents = calloc(nb, sizeof(*ents));
+	size_t pos = 0, len = b->n, saved = 0, k;
+	struct xbuf one = { 0 };
+	struct htx_blk *blk;
+	struct ist name;
+
+	if (!trim.skip || !ents)
+		goto out;
+	for (blk = htx_get_first_blk(htx); blk; blk = htx_get_next_blk(htx, blk)) {
+		if (htx_get_blk_type(blk) == HTX_BLK_EOH)
+			break;
+		if (htx_get_blk_type(blk) != HTX_BLK_HDR)
+			continue;
+		name = htx_get_blk_name(htx, blk);
+		for (k = 0; k < sizeof(needed) / sizeof(needed[0]); k++)
+			if (conf->req_hold && isteq(name, ist(needed[k])))
+				break;
+		if (k == sizeof(needed) / sizeof(needed[0]) && hdr_pass(conf, name, HDRS_REQ)) {
+			one.n = 0;
+			xnap_ent_str(&one, ist2x(name), ist2x(htx_get_blk_value(htx, blk)));
+			ents[n++] = (struct trim_ent){ .pos = pos, .size = one.n, .name = name };
+		}
+		pos++;
+	}
+	qsort(ents, n, sizeof(*ents), trim_cmp);
+	for (i = 0; i < n && !ok; i++) {
+		trim.skip[ents[i].pos] = 1;
+		saved += ents[i].size;
+		for (k = 0; k < (size_t)i; k++)
+			if (isteq(ents[k].name, ents[i].name))
+				break;
+		if (k == (size_t)i) {
+			if (trim.names.n)
+				xbuf_put(&trim.names, ",", 1);
+			xbuf_put(&trim.names, ents[i].name.ptr, ents[i].name.len);
+		}
+		if (len + trim.names.n > max + saved)
+			continue;               /* no need to try yet */
+		b->n = 0;
+		notify_request(b, conf, s, ctx, 2, &trim);
+		ok = !b->err && !trim.names.err && b->n <= max;
+	}
+ out:
+	xbuf_free(&one);
+	xbuf_free(&trim.names);
+	free(trim.skip);
+	free(ents);
+	return ok;
+}
+
+/* The NOTIFY for <xs>, without what is optional when it is too large. Returns 0
+ * when it remains so, or there is no memory.
+ */
+static int build_notify(struct xbuf *b, const struct xngin_conf *conf, const struct xngin_step *st,
+                        struct stream *s, struct xngin_ctx *ctx, const struct xngin_xstream *xs)
+{
+	const size_t max = xngin_xs_max_payload(xs);
+	int slim;
+
+	for (slim = 0; slim <= 2; slim++) {
+		b->n = 0;
+		notify_request(b, conf, s, ctx, slim, NULL);
+		if (b->err)
+			return 0;
+		if (b->n <= max)
+			return 1;
+	}
+	GRP_INC(st->grp, head_oversize);
+	set_var_txt(s, "error", "head-oversize");
+	return conf->head == HEAD_TRIM && trim_notify(b, conf, s, ctx, max);
 }
 
 static void notify_response(struct xbuf *b, const struct xngin_conf *conf, struct stream *s,
@@ -689,7 +927,7 @@ static void notify_response(struct xbuf *b, const struct xngin_conf *conf, struc
 	struct http_hdr_ctx hdr = { .blk = NULL };
 	struct ist meth = http_known_methods[txn->meth];
 	struct xbuf hdrs = { 0 };
-	const char *ja4;
+	const struct xngin_hello *hello;
 	size_t n;
 
 	put_msg_name(b, "http-response");
@@ -700,7 +938,7 @@ static void notify_response(struct xbuf *b, const struct xngin_conf *conf, struc
 	xnap_kv_str(b, "uri", xstr2(ctx->uri.p, ctx->uri.n));
 	xnap_kv_str(b, "request-id", xstr2(ctx->id, strlen(ctx->id)));
 	put_addr(b, "src-ip", NULL, sc_get_src(s->scf) ? sc_src(s->scf) : NULL);
-	encode_headers(&hdrs, htx, 1);
+	encode_headers(&hdrs, htx, conf, HDRS_RES, NULL);
 	xnap_kv_kvl(b, "headers", &hdrs);
 	xbuf_free(&hdrs);
 	put_vars(b, conf, s, ctx, 1);
@@ -710,8 +948,9 @@ static void notify_response(struct xbuf *b, const struct xngin_conf *conf, struc
 		xnap_kv_uint(b, "content-length", XNAP_T_UINT64, clen);
 		xnap_kv_uint(b, "body-len", XNAP_T_UINT64, clen);
 	}
-	if (conn && (ja4 = xngin_tls_ja4(conn)))
-		xnap_kv_str(b, "ja4", xstr2(ja4, strlen(ja4)));
+	hello = conn ? xngin_tls_hello(conn) : NULL;
+	if (hello && hello->shown && hello->ja4[0])
+		xnap_kv_str(b, "ja4", xstr2(hello->ja4, strlen(hello->ja4)));
 
 	/* a WAF runs its request rules again from these; dropped if too much */
 	n = b->n;
@@ -886,7 +1125,7 @@ static int target_ok(struct xstr v)
 /* Applies req-uri, or else req-args. One that cannot be sent is ignored, like
  * in nginx; 0 when the new target does not fit.
  */
-static int edit_target(struct xngin_conf *conf, struct htx *htx, const struct xnap_verdict *v)
+static int edit_target(const struct xngin_conf *conf, struct htx *htx, const struct xnap_verdict *v)
 {
 	struct ist uri = htx_sl_req_uri(http_get_stline(htx)), path, args;
 	struct http_uri_parser parser = http_uri_parser_init(uri);
@@ -927,23 +1166,34 @@ static int edit_target(struct xngin_conf *conf, struct htx *htx, const struct xn
 	return ret;
 }
 
-static int request_verdict(struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
-                           struct channel *chn)
+/* A verdict that may answer the next request with the same key: what it changes
+ * in this one would be lost.
+ */
+static int cacheable(const struct xnap_verdict *v)
 {
-	struct xnap_verdict *v = &ctx->req_v;
+	return v->cache_ttl && (v->action == XNAP_ACT_DENY || (v->action == XNAP_ACT_ALLOW && !v->body_stream)) &&
+	       !v->hdr_set.p && !v->hdr_unset.p && !v->req_body.p && !v->req_uri.p && !v->req_args.p &&
+	       !v->res_body.p && !v->location.p && !v->vars.p;
+}
+
+static int request_verdict(const struct xngin_conf *conf, const struct xngin_step *st, struct xngin_ctx *ctx,
+                           struct stream *s, struct channel *chn)
+{
+	struct xnap_verdict verdict, *v = &verdict;
 	struct body *body = &ctx->req_body;
 	struct htx *htx = htxbuf(&s->req.buf);
 	const struct xbuf *page = &ctx->req.page;
 
-	if (xnap_verdict_get(xstr2(ctx->req.verdict.p, ctx->req.verdict.n), v) < 0) {
-		memset(v, 0, sizeof(*v));
-		return fail_policy(conf, s, "undecodable request verdict");
-	}
+	if (xnap_verdict_get(xstr2(ctx->req.verdict.p, ctx->req.verdict.n), v) < 0)
+		return fail_policy(conf, st, s, "proto", "undecodable request verdict");
 
 	if (v->action == XNAP_ACT_ALLOW && (v->req_body.p || v->body_stream)) {
-		if (body->hold != HOLD_NONE)
-			discard(body);
+		if (body->hold != HOLD_NONE) {
+			if (body->hold != HOLD_DISCARD)
+				discard(body);
+		}
 		else if (v->body_stream) {
+			set_var_txt(s, "error", "repl");
 			send_log(conf->px, LOG_ERR, "xngin: no held request body to replace, answering 503\n");
 			return reply_status(s, 503);
 		}
@@ -955,15 +1205,25 @@ static int request_verdict(struct xngin_conf *conf, struct xngin_ctx *ctx, struc
 			discard(body);
 		v->body = xstr2(page->p, page->n);
 	}
-	if (ctx->req.state == XS_STREAM)
-		return stream_due(conf, &ctx->req, chn) ? DO_WAIT :
-		       failed(conf, ctx, &ctx->req, s, "agent took too long to stream a body");
+	if (ctx->req.state == XS_STREAM) {
+		if (stream_due(st, &ctx->req, chn))
+			return DO_WAIT;
+		GRP_INC(st->grp, timeouts);
+		return failed(conf, st, ctx, &ctx->req, s, "timeout", "agent took too long to stream a body");
+	}
 	if (v->action == XNAP_ACT_ALLOW && body->hold == HOLD_DISCARD && !body->eom) {
 		chn->analyse_exp = TICK_ETERNITY;
 		return DO_WAIT;
 	}
 
-	set_vars(s, v->vars);
+	note_verdict(s, ctx->cached ? NULL : &ctx->req, v);
+	if (!ctx->cached) {
+		count_verdict(st->grp, v);
+		if (ctx->cache_key.n && cacheable(v))
+			xngin_cache_put(st->grp, xstr2(ctx->cache_key.p, ctx->cache_key.n),
+			                xstr2(ctx->req.verdict.p, ctx->req.verdict.n),
+			                v->body_stream ? xstr2(page->p, page->n) : xstr2(NULL, 0), v->cache_ttl);
+	}
 	if (v->action == XNAP_ACT_NONE) {
 		send_log(conf->px, LOG_WARNING, "xngin: request verdict without a known action, answering 500\n");
 		return reply_status(s, 500);
@@ -971,11 +1231,6 @@ static int request_verdict(struct xngin_conf *conf, struct xngin_ctx *ctx, struc
 	if (v->action != XNAP_ACT_ALLOW)
 		return reply_verdict(ctx, s, v);
 
-	/* an edit the agent relies on and we cannot make: never pass without it */
-	if (v->res_body.p) {
-		send_log(conf->px, LOG_ERR, "xngin: res-body in a request verdict is not supported, answering 503\n");
-		return reply_status(s, 503);
-	}
 	if (!edit_headers(htx, v->hdr_set, v->hdr_unset, EDIT_REQ) || !edit_target(conf, htx, v)) {
 		send_log(conf->px, LOG_ERR, "xngin: request head does not fit after the agent's edits, answering 500\n");
 		return reply_status(s, 500);
@@ -987,6 +1242,15 @@ static int request_verdict(struct xngin_conf *conf, struct xngin_ctx *ctx, struc
 		xbuf_put(&body->data, v->req_body.p, v->req_body.n);
 		if (body->data.err || !set_length(&s->txn.http->req, htx, body->data.n, 1))
 			return reply_status(s, 500);
+		body->hold = HOLD_WAIT;         /* it is what the next agent sees */
+		body->cut = 0;
+		ctx->replaced = 1;
+	}
+	if (v->res_hdr_set.p || v->res_hdr_unset.p || v->res_body.p) {
+		if (v->res_body.p)
+			ctx->res_replace = 1;
+		ctx->kept[ctx->nb_kept++] = ctx->req.verdict;
+		memset(&ctx->req.verdict, 0, sizeof(ctx->req.verdict));
 	}
 	return DO_PASS;
 }
@@ -1025,7 +1289,8 @@ static int send_continue(struct xngin_ctx *ctx, struct stream *s)
 	struct htx_sl *sl;
 	int ok;
 
-	if (!http_find_header(htxbuf(&s->req.buf), ist("expect"), &hdr, 0) ||
+	if (ctx->continued || ctx->req_body.hold == HOLD_NONE ||
+	    !http_find_header(htxbuf(&s->req.buf), ist("expect"), &hdr, 0) ||
 	    !isteqi(hdr.value, ist("100-continue")) ||
 	    (s->txn.http->req.flags & HTTP_MSGF_EXPECT_CHECKED))
 		return 1;
@@ -1047,38 +1312,214 @@ static int send_continue(struct xngin_ctx *ctx, struct stream *s)
 	return 1;
 }
 
-static int request_step(struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
-                        struct channel *chn)
+/* an asynchronous stream has ended: all it leaves is variables */
+static void bg_landed(struct xngin_xstream *xs)
+{
+	struct xngin_group *grp = xs->owner;
+	struct xnap_verdict v;
+
+	if (xs->state == XS_VERDICT && xnap_verdict_get(xstr2(xs->verdict.p, xs->verdict.n), &v) >= 0) {
+		note_verdict(xs->strm, xs, &v);
+		count_verdict(grp, &v);
+		return;
+	}
+	if (xs->state == XS_VERDICT)
+		xs->error = "proto";
+	if (!xs->error)
+		xs->error = "down";
+	set_var_txt(xs->strm, "error", xs->error);
+	if (strcmp(xs->error, "timeout") == 0)
+		GRP_INC(grp, timeouts);
+	else
+		GRP_INC(grp, lost);
+}
+
+/* Tells an agent and goes on. Its verdict counts until the next one is asked;
+ * the agent may finish what it does after that.
+ */
+static int async_step(const struct xngin_conf *conf, const struct xngin_step *st, struct xngin_ctx *ctx,
+                      struct stream *s, struct channel *chn)
 {
 	struct body *body = &ctx->req_body;
 	struct xbuf b = { 0 };
-	size_t max;
-	int status;
+	int held = body->hold == HOLD_WAIT;
 
-	if (ctx->req.state == XS_IDLE) {
-		if (xngin_ip_banned(sc_get_src(s->scf) ? sc_src(s->scf) : NULL))
-			return reply_status(s, 403);
-		if (ctx->clash) {
-			send_log(conf->px, LOG_ERR, "xngin: the frontend's xngin filter holds the same bodies, answering 500\n");
+	if (held && !body->eom && !body->cut) {
+		if (!send_continue(ctx, s))
 			return reply_status(s, 500);
+		chn->analyse_exp = TICK_ETERNITY;
+		return DO_WAIT;
+	}
+	xngin_xs_done(&ctx->bg);
+	xngin_xs_reset(&ctx->bg);
+	if (!xngin_xs_async(st->grp, &ctx->bg, s, bg_landed, st->grp)) {
+		GRP_INC(st->grp, shed);
+		set_var_txt(s, "error", "down");
+		return DO_PASS;
+	}
+	if (!build_notify(&b, conf, st, s, ctx, &ctx->bg)) {
+		GRP_INC(st->grp, shed);
+		xngin_xs_close(&ctx->bg);
+	}
+	else {
+		GRP_INC(st->grp, async);
+		xngin_xs_send(&ctx->bg, XNAP_NOTIFY, XNAP_F_ASYNC | (held ? XNAP_F_HAS_BODY : 0), xstr2(b.p, b.n));
+		if (held)
+			send_body(&ctx->bg, body, conf->req_max);
+		if (!xngin_xs_expire(&ctx->bg, st->timeout))
+			xngin_xs_close(&ctx->bg);
+	}
+	xbuf_free(&b);
+	return DO_PASS;
+}
+
+/* an agent that cannot be told of the request because its head is too large */
+static int head_oversize(const struct xngin_conf *conf, const struct xngin_step *st, struct stream *s)
+{
+	send_log(conf->px, LOG_WARNING, "xngin: request head too large to inspect (%s), %s\n", st->grp->name,
+	         conf->head == HEAD_PASS ? "passing" : "answering 400");
+	return conf->head == HEAD_PASS ? DO_PASS : reply_status(s, 400);
+}
+
+static int sync_step(const struct xngin_conf *conf, const struct xngin_step *st, struct xngin_ctx *ctx,
+                     struct stream *s, struct channel *chn)
+{
+	struct body *body = &ctx->req_body;
+	struct xngin_xstream *xs = &ctx->req;
+	struct xbuf b = { 0 };
+	int ok;
+
+	if (xs->state == XS_IDLE) {
+		xngin_xs_done(&ctx->bg);
+		chn->analyse_exp = tick_add(now_ms, st->timeout);
+		xs->page_max = conf->req_max;
+		if (!xngin_xs_connect(st->grp, xs, s, 0)) {
+			GRP_INC(st->grp, lost);
+			return fail_policy(conf, st, s, "down", "no agent connection for a request");
 		}
-		snprintf(ctx->id, sizeof(ctx->id), "%016llx%016llx",
-		         (ullong)ha_random64(), (ullong)ha_random64());
-		save_request(ctx, s, conf->res_hold);
-		if (ctx->uri.err)
-			return reply_status(s, 500);
-		if (conf->req_hold && has_body(s)) {
-			if (!conf->req_pass && content_length(htxbuf(&chn->buf)) > conf->req_max)
-				return reply_status(s, 413);
-			body->hold = HOLD_WAIT;
-		}
-		chn->analyse_exp = tick_add(now_ms, conf->timeout);
-		ctx->req.page_max = conf->req_max;
-		if (!xngin_xs_connect(conf, &ctx->req, s))
-			return fail_policy(conf, s, "no agent connection for a request");
-		if (body->hold == HOLD_WAIT && !send_continue(ctx, s))
+		if (!send_continue(ctx, s))
 			return reply_status(s, 500);
 	}
+ again:
+	if (xs->state == XS_CONN && xngin_xs_ready(xs)) {
+		ok = build_notify(&b, conf, st, s, ctx, xs);
+		if (ok)
+			xngin_xs_send(xs, XNAP_NOTIFY, body->hold == HOLD_WAIT ? XNAP_F_HAS_BODY : 0, xstr2(b.p, b.n));
+		xbuf_free(&b);
+		if (!ok)
+			return head_oversize(conf, st, s);
+		if (!ctx->retried)
+			GRP_INC(st->grp, requests);
+		/* an upload takes the time it takes, "timeout client" bounds it */
+		if (body->hold == HOLD_WAIT)
+			chn->analyse_exp = TICK_ETERNITY;
+	}
+
+	switch (xs->state) {
+	case XS_OPEN:
+		if (body->hold != HOLD_WAIT)
+			break;
+		send_body(xs, body, conf->req_max);
+		if (body->last_sent && !tick_isset(chn->analyse_exp))
+			chn->analyse_exp = tick_add(now_ms, st->timeout);
+		break;
+	case XS_STREAM:
+	case XS_VERDICT:
+		return request_verdict(conf, st, ctx, s, chn);
+	case XS_FAILED:
+		GRP_INC(st->grp, lost);
+		if (retry(st, xs, body, &ctx->retried, s, chn))
+			goto again;
+		return failed(conf, st, ctx, xs, s, "down", "agent connection lost during a request");
+	default:
+		break;
+	}
+
+	if (tick_is_expired(chn->analyse_exp, now_ms)) {
+		GRP_INC(st->grp, timeouts);
+		if (retry(st, xs, body, &ctx->retried, s, chn))
+			goto again;
+		return fail_policy(conf, st, s, "timeout", "request verdict timed out");
+	}
+	if (body->cut && body->hold == HOLD_WAIT)
+		channel_dont_read(chn);         /* nobody inspects the rest */
+	return DO_WAIT;
+}
+
+/* the verdict an earlier request with the same key got; 0 for a refusal */
+static int look_up(const struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s)
+{
+	struct xngin_group *grp = conf->steps[0].grp;
+	struct buffer *txt = alloc_trash_chunk();
+	struct xnap_verdict v;
+	int ret;
+
+	if (txt)
+		txt->data = sess_build_logline(s->sess, s, txt->area, txt->size, &conf->cache_key);
+	if (txt && txt->data)
+		xbuf_put(&ctx->cache_key, txt->area, txt->data);
+	free_trash_chunk(txt);
+	if (!ctx->cache_key.n) {
+		set_var_txt(s, "cache", "bypass");
+		return 1;
+	}
+	ret = xngin_cache_get(grp, xstr2(ctx->cache_key.p, ctx->cache_key.n), &ctx->req.verdict, &ctx->req.page);
+	set_var_txt(s, "cache", ret > 0 ? "hit" : "miss");
+	if (ret <= 0) {
+		GRP_INC(grp, cache_misses);
+		return ret == 0;
+	}
+	GRP_INC(grp, cache_hits);
+	ctx->req.state = XS_VERDICT;
+	ctx->cached = 1;
+	/* its size was not looked at yet: the limit applies all the same */
+	ctx->drain = ctx->req_body.hold == HOLD_WAIT && !conf->req_pass &&
+	             content_length(htxbuf(&s->req.buf)) < 0 &&
+	             xnap_verdict_get(xstr2(ctx->req.verdict.p, ctx->req.verdict.n), &v) >= 0 &&
+	             v.action == XNAP_ACT_ALLOW;
+	return 1;
+}
+
+/* what comes before the first agent is asked: DO_PASS to go on */
+static int request_begin(const struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
+                         struct channel *chn)
+{
+	const struct sockaddr_storage *src = sc_get_src(s->scf) ? sc_src(s->scf) : NULL;
+	int i;
+
+	for (i = 0; i < conf->nb_steps; i++)
+		if (xngin_ip_banned(conf->steps[i].grp, src))
+			return reply_status(s, 403);
+	if (ctx->clash) {
+		send_log(conf->px, LOG_ERR, "xngin: the frontend's xngin filter holds the same bodies, answering 500\n");
+		return reply_status(s, 500);
+	}
+	snprintf(ctx->id, sizeof(ctx->id), "%016llx%016llx",
+	         (ullong)ha_random64(), (ullong)ha_random64());
+	if (!save_request(ctx, conf, s))
+		return reply_status(s, 500);
+	if (conf->req_hold && has_body(s)) {
+		if (!conf->req_pass && content_length(htxbuf(&chn->buf)) > conf->req_max)
+			return reply_status(s, 413);
+		ctx->req_body.hold = HOLD_WAIT;
+	}
+	if (conf->has_cache_key && !look_up(conf, ctx, s))
+		return reply_status(s, 500);
+	if (ctx->drain && !send_continue(ctx, s))
+		return reply_status(s, 500);
+	ctx->begun = 1;
+	return DO_PASS;
+}
+
+static int request_step(const struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
+                        struct channel *chn)
+{
+	struct body *body = &ctx->req_body;
+	const struct xngin_step *st;
+	int status, ret;
+
+	if (!ctx->begun && (ret = request_begin(conf, ctx, s, chn)) != DO_PASS)
+		return ret;
 
 	if (body->hold == HOLD_WAIT || body->hold == HOLD_DISCARD) {
 		if (!collect(body, chn))
@@ -1086,58 +1527,28 @@ static int request_step(struct xngin_conf *conf, struct xngin_ctx *ctx, struct s
 		status = client_failed(body, s, chn);
 		if (status)
 			return reply_status(s, status);
-		if (body->data.n > conf->req_max && ctx->req.state != XS_VERDICT &&
-		    ctx->req.state != XS_STREAM) {
+		if (body->data.n > conf->req_max && !ctx->replaced &&
+		    (ctx->drain || (ctx->req.state != XS_VERDICT && ctx->req.state != XS_STREAM))) {
 			if (!conf->req_pass)
 				return reply_status(s, 413);
 			body->cut = 1;
 		}
+		if (ctx->drain && !body->eom)
+			return DO_WAIT;
 	}
 
-	if (ctx->req.state == XS_CONN && xngin_xs_ready(&ctx->req)) {
-		max = xngin_xs_max_payload(&ctx->req);
-		notify_request(&b, conf, s, ctx, 1);
-		if (b.n > max) {
-			b.n = 0;
-			notify_request(&b, conf, s, ctx, 0);
-		}
-		if (b.err || b.n > max) {
-			xbuf_free(&b);
-			send_log(conf->px, LOG_WARNING, "xngin: request head too large to inspect, answering 400\n");
-			return reply_status(s, 400);
-		}
-		xngin_xs_send(&ctx->req, XNAP_NOTIFY, body->hold == HOLD_WAIT ? XNAP_F_HAS_BODY : 0,
-		              xstr2(b.p, b.n));
-		xbuf_free(&b);
-		/* an upload takes the time it takes, "timeout client" bounds it */
-		if (body->hold == HOLD_WAIT)
-			chn->analyse_exp = TICK_ETERNITY;
+	while (ctx->step < conf->nb_steps) {
+		st = &conf->steps[ctx->step];
+		ret = st->async ? async_step(conf, st, ctx, s, chn) : sync_step(conf, st, ctx, s, chn);
+		if (ret != DO_PASS)
+			return ret;
+		xngin_xs_close(&ctx->req);
+		xngin_xs_reset(&ctx->req);
+		ctx->retried = 0;
+		body->sent = body->last_sent = 0;
+		ctx->step++;
 	}
-
-	switch (ctx->req.state) {
-	case XS_OPEN:
-		if (body->hold != HOLD_WAIT)
-			break;
-		send_body(&ctx->req, body, conf->req_max);
-		if (body->last_sent && !tick_isset(chn->analyse_exp))
-			chn->analyse_exp = tick_add(now_ms, conf->timeout);
-		break;
-	case XS_STREAM:
-	case XS_VERDICT:
-		return request_verdict(conf, ctx, s, chn);
-	case XS_FAILED:
-		return failed(conf, ctx, &ctx->req, s, "agent connection lost during a request");
-	case XS_CLOSED:
-		return DO_PASS;
-	default:
-		break;
-	}
-
-	if (tick_is_expired(chn->analyse_exp, now_ms))
-		return fail_policy(conf, s, "request verdict timed out");
-	if (body->cut && body->hold == HOLD_WAIT)
-		channel_dont_read(chn);         /* nobody inspects the rest */
-	return DO_WAIT;
+	return DO_PASS;
 }
 
 /* Lets the request go. The body goes back at once as far as it fits, so that
@@ -1165,20 +1576,26 @@ static void release_request(struct xngin_ctx *ctx, struct stream *s, struct filt
 static int xngin_pre_analyze(struct stream *s, struct filter *f, struct channel *chn,
                              unsigned int an_bit)
 {
+	struct http_hdr_ctx hdr = { .blk = NULL };
 	struct xngin_conf *conf = FLT_CONF(f);
 	struct xngin_ctx *ctx = f->ctx;
 	int ret;
 
 	if (an_bit != AN_REQ_HTTP_PROCESS_FE && an_bit != AN_REQ_HTTP_PROCESS_BE)
 		return 1;
+	if (ctx->passed)
+		return 1;
 	ret = request_step(conf, ctx, s, chn);
-	if (ret == DO_PASS && conf->res_hold) {
+	if (ret == DO_PASS && conf->res_hold && conf->range == RANGE_STRIP) {
 		/* A response is inspected whole or not at all: a client that
 		 * picks the range could fetch in pieces what it is denied.
 		 */
 		remove_header(htxbuf(&chn->buf), ist("range"));
 		remove_header(htxbuf(&chn->buf), ist("if-range"));
 	}
+	else if (ret == DO_PASS)
+		ctx->ranged = http_find_header(htxbuf(&chn->buf), ist("range"), &hdr, 1);
+	ctx->passed = ret == DO_PASS;
 	if ((ctx->req_body.hold == HOLD_WAIT || ctx->req_body.hold == HOLD_DISCARD) && ret == DO_PASS)
 		release_request(ctx, s, f, chn);
 	if (ret == DO_REPLIED) {
@@ -1219,9 +1636,11 @@ static int release(struct xngin_ctx *ctx, struct stream *s, struct filter *f, st
 	return DO_PASS;
 }
 
-/* the original body is complete and dropped: send the replacement instead */
+/* The original body is complete and dropped: send the replacement instead. <v>:
+ * the verdict on the response, or NULL for what those on the request ask for.
+ */
 static int release_replaced(struct xngin_ctx *ctx, struct stream *s, struct filter *f,
-                            struct channel *chn, const struct xnap_verdict *v)
+                            struct channel *chn, struct xstr body, const struct xnap_verdict *v)
 {
 	struct htx *htx = htxbuf(&chn->buf);
 	size_t i;
@@ -1233,17 +1652,19 @@ static int release_replaced(struct xngin_ctx *ctx, struct stream *s, struct filt
 			return reply_status(s, 500);
 		s->txn.http->status = 200;
 	}
-	if (!edit_headers(htx, v->res_hdr_set, v->res_hdr_unset, EDIT_RES) ||
-	    !set_length(&s->txn.http->rsp, htx, v->res_body.n, 0))
+	if (!(v ? edit_headers(htx, v->res_hdr_set, v->res_hdr_unset, EDIT_RES) :
+	          edit_response(ctx, htx, EDIT_RES)) ||
+	    !set_length(&s->txn.http->rsp, htx, body.n, 0))
 		return reply_status(s, 500);
+	ctx->res_body.trailers.n = 0;
 	ctx->res_body.data.n = ctx->res_body.pos = 0;
-	xbuf_put(&ctx->res_body.data, v->res_body.p, v->res_body.n);
+	xbuf_put(&ctx->res_body.data, body.p, body.n);
 	if (ctx->res_body.data.err)
 		return reply_status(s, 500);
 	return release(ctx, s, f, chn);
 }
 
-static int response_verdict(struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
+static int response_verdict(const struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
                             struct filter *f, struct channel *chn)
 {
 	const struct xbuf *page = &ctx->res.page;
@@ -1255,12 +1676,15 @@ static int response_verdict(struct xngin_conf *conf, struct xngin_ctx *ctx, stru
 
 	if (xnap_verdict_get(xstr2(ctx->res.verdict.p, ctx->res.verdict.n), &v) < 0 ||
 	    v.action == XNAP_ACT_NONE) {
-		if (fail_policy(conf, s, "unusable response verdict") != DO_PASS)
+		if (fail_policy(conf, &conf->res, s, "proto", "unusable response verdict") != DO_PASS)
 			return DO_REPLIED;
 		return release(ctx, s, f, chn);
 	}
-	if (body->hold == HOLD_WAIT)
-		set_vars(s, v.vars);
+	if (ctx->res.state == XS_VERDICT && !ctx->res_counted) {
+		note_verdict(s, &ctx->res, &v);
+		count_verdict(conf->res.grp, &v);
+		ctx->res_counted = 1;
+	}
 	if (v.body_stream && v.action == XNAP_ACT_ALLOW)
 		v.res_body = xstr2(page->p, page->n);
 	if (v.body_stream && v.action == XNAP_ACT_DENY)
@@ -1270,8 +1694,10 @@ static int response_verdict(struct xngin_conf *conf, struct xngin_ctx *ctx, stru
 	if (ctx->res.state == XS_STREAM) {
 		if (!nobody && body->hold != HOLD_DISCARD)
 			discard(body);
-		return stream_due(conf, &ctx->res, chn) ? DO_WAIT :
-		       failed(conf, ctx, &ctx->res, s, "agent took too long to stream a body");
+		if (stream_due(&conf->res, &ctx->res, chn))
+			return DO_WAIT;
+		GRP_INC(conf->res.grp, timeouts);
+		return failed(conf, &conf->res, ctx, &ctx->res, s, "timeout", "agent took too long to stream a body");
 	}
 	if (v.action != XNAP_ACT_ALLOW)
 		return reply_verdict(ctx, s, &v);
@@ -1282,27 +1708,26 @@ static int response_verdict(struct xngin_conf *conf, struct xngin_ctx *ctx, stru
 			chn->analyse_exp = TICK_ETERNITY;
 			return DO_WAIT;
 		}
-		body->trailers.n = 0;
-		return release_replaced(ctx, s, f, chn, &v);
+		return release_replaced(ctx, s, f, chn, v.res_body, &v);
 	}
 	if (!edit_headers(htxbuf(&chn->buf), v.res_hdr_set, v.res_hdr_unset, EDIT_RES))
 		return reply_status(s, 500);
 	return release(ctx, s, f, chn);
 }
 
-static int pass_uninspected(struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
-                            struct filter *f, struct channel *chn, const char *why)
+static int pass_uninspected(const struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
+                            struct filter *f, struct channel *chn, const char *err, const char *why)
 {
-	if (fail_policy(conf, s, why) != DO_PASS)
+	if (fail_policy(conf, &conf->res, s, err, why) != DO_PASS)
 		return DO_REPLIED;
 	return release(ctx, s, f, chn);
 }
 
-static int oversize(struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
+static int oversize(const struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
                     struct filter *f, struct channel *chn)
 {
 	if (conf->oversize_fail)
-		return pass_uninspected(conf, ctx, s, f, chn, "response over response-body-max");
+		return pass_uninspected(conf, ctx, s, f, chn, "oversize", "response over response-body-max");
 	return release(ctx, s, f, chn);
 }
 
@@ -1352,10 +1777,33 @@ static int is_stream_type(const struct htx *htx)
 	       (type.ptr[grpc.len] == '+' || type.ptr[grpc.len] == '-');
 }
 
+/* "response-types": the media type without its parameters. One that is not given
+ * is in no list.
+ */
+static int is_wanted_type(const struct xngin_conf *conf, const struct htx *htx)
+{
+	struct http_hdr_ctx hdr = { .blk = NULL };
+	struct ist type;
+
+	if (!conf->types)
+		return 1;
+	if (!http_find_header(htx, ist("content-type"), &hdr, 1))
+		return 0;
+	type = iststop(hdr.value, ';');
+	while (type.len && (type.ptr[type.len - 1] == ' ' || type.ptr[type.len - 1] == '\t'))
+		type.len--;
+	return xstr_in_list(xstr2(conf->types, strlen(conf->types)), ist2x(type));
+}
+
 /************************** tap **************************/
 
-static void tap_end(struct xngin_ctx *ctx, struct stream *s, uint32_t flags)
+/* <how>: "done", or why the copy is cut */
+static void tap_end(struct xngin_ctx *ctx, struct stream *s, const char *how)
 {
+	const uint32_t flags = strcmp(how, "done") ? XNAP_F_TRUNCATED : 0;
+
+	set_var_txt(s, "tap", ctx->tap.state == XS_FAILED ? "aborted" :
+	                      ctx->tap.state == XS_VERDICT ? "done" : how);
 	if (ctx->tap.state == XS_OPEN)
 		xngin_xs_send(&ctx->tap, XNAP_BODY, XNAP_F_LAST | flags, xstr2(NULL, 0));
 	xngin_xs_done(&ctx->tap);
@@ -1366,7 +1814,7 @@ static void tap_end(struct xngin_ctx *ctx, struct stream *s, uint32_t flags)
 /* Announces the response to the agent. Whatever stands in the way, the
  * response passes: a tap is best effort.
  */
-static void tap_start(struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
+static void tap_start(const struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
                       struct filter *f, struct channel *chn)
 {
 	const struct http_txn *txn = s->txn.http;
@@ -1378,29 +1826,37 @@ static void tap_start(struct xngin_conf *conf, struct xngin_ctx *ctx, struct str
 	    txn->status == 304 || (txn->meth == HTTP_METH_CONNECT && txn->status < 300) ||
 	    ctx->tap.state != XS_IDLE)
 		return;
-	if (!xngin_xs_tap(conf, &ctx->tap, s)) {
+	if (!xngin_xs_tap(conf->res.grp, &ctx->tap, s)) {
+		GRP_INC(conf->res.grp, tap_dropped);
+		set_var_txt(s, "tap", "dropped");
 		xngin_xs_close(&ctx->tap);
 		return;
 	}
 	max = xngin_xs_max_payload(&ctx->tap);
 	notify_response(&b, conf, s, ctx, clen, max);
-	if (b.err || b.n > max)
+	if (b.err || b.n > max) {
+		GRP_INC(conf->res.grp, tap_dropped);
+		set_var_txt(s, "tap", "dropped");
 		xngin_xs_close(&ctx->tap);
+	}
 	else {
+		GRP_INC(conf->res.grp, tap_sent);
 		xngin_xs_send(&ctx->tap, XNAP_NOTIFY, XNAP_F_ASYNC | (clen ? XNAP_F_HAS_BODY : 0),
 		              xstr2(b.p, b.n));
 		if (clen) {
 			ctx->tap_exp = tick_add(now_ms, TAP_TIME);
 			register_data_filter(s, chn, f);
 		}
-		else
+		else {
+			set_var_txt(s, "tap", "done");
 			xngin_xs_done(&ctx->tap);
+		}
 	}
 	xbuf_free(&b);
 }
 
 /* copies what passes; the client never waits for it */
-static void tap_data(struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
+static void tap_data(const struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
                      struct channel *chn, unsigned int offset, unsigned int len)
 {
 	struct htx *htx = htxbuf(&chn->buf);
@@ -1417,8 +1873,14 @@ static void tap_data(struct xngin_conf *conf, struct xngin_ctx *ctx, struct stre
 		v = ist2(htx_get_blk_value(htx, blk).ptr + skip, n);
 		while (v.len) {
 			n = MIN(MIN(v.len, conf->res_max - ctx->tap_sent), xngin_xs_max_payload(&ctx->tap));
-			if (!n || xngin_xs_congested(&ctx->tap)) {
-				tap_end(ctx, s, XNAP_F_TRUNCATED);
+			if (!n) {
+				GRP_INC(conf->res.grp, tap_trunc_cap);
+				tap_end(ctx, s, "trunc_cap");
+				return;
+			}
+			if (xngin_xs_congested(&ctx->tap)) {
+				GRP_INC(conf->res.grp, tap_trunc_queue);
+				tap_end(ctx, s, "trunc_queue");
 				return;
 			}
 			xngin_xs_send(&ctx->tap, XNAP_BODY, 0, xstr2(v.ptr, n));
@@ -1430,37 +1892,76 @@ static void tap_data(struct xngin_conf *conf, struct xngin_ctx *ctx, struct stre
 	chn->analyse_exp = ctx->tap.state == XS_OPEN ? ctx->tap_exp : TICK_ETERNITY;
 }
 
-static int response_step(struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
+/* A verdict on the request gave the body of the response: the server's is read
+ * and dropped.
+ */
+static int replace_response(struct xngin_ctx *ctx, struct stream *s, struct filter *f, struct channel *chn)
+{
+	struct xnap_verdict v;
+	int i, status;
+
+	if (!collect(&ctx->res_body, chn))
+		return reply_status(s, 500);
+	status = server_failed(ctx, s, chn);
+	if (status)
+		return reply_status(s, status);
+	if (!ctx->res_body.eom)
+		return DO_WAIT;
+	for (i = ctx->nb_kept - 1; i >= 0; i--)
+		if (xnap_verdict_get(xstr2(ctx->kept[i].p, ctx->kept[i].n), &v) >= 0 && v.res_body.p)
+			return release_replaced(ctx, s, f, chn, v.res_body, NULL);
+	return reply_status(s, 500);
+}
+
+static int response_step(const struct xngin_conf *conf, struct xngin_ctx *ctx, struct stream *s,
                          struct filter *f, struct channel *chn)
 {
+	const struct xngin_step *st = &conf->res;
 	struct http_txn *txn = s->txn.http;
 	struct xbuf b = { 0 };
 	int64_t clen;
 	int status;
 
 	if (ctx->res_body.hold == HOLD_NONE) {
-		/* the request's verdict may carry edits for the response */
-		if (!edit_headers(htxbuf(&chn->buf), ctx->req_v.res_hdr_set,
-		                  ctx->req_v.res_hdr_unset, EDIT_RES))
+		if (ctx->res_replace && txn->meth != HTTP_METH_HEAD && txn->status >= 200 &&
+		    txn->status != 204 && txn->status != 304 &&
+		    !(txn->meth == HTTP_METH_CONNECT && txn->status < 300)) {
+			ctx->res_body.hold = HOLD_DISCARD;
+			chn->analyse_exp = TICK_ETERNITY;
+		}
+		else
+			ctx->res_replace = 0;
+	}
+	if (ctx->res_replace)
+		return replace_response(ctx, s, f, chn);
+
+	if (ctx->res_body.hold == HOLD_NONE) {
+		/* the request's verdicts may carry edits for the response */
+		if (!edit_response(ctx, htxbuf(&chn->buf), EDIT_RES))
 			return reply_status(s, 500);
+		if (!is_wanted_type(conf, htxbuf(&chn->buf)))
+			return DO_PASS;
 		if (conf->res_tap)
 			tap_start(conf, ctx, s, f, chn);
 		if (!conf->res_hold || txn->status == 101 || is_stream_type(htxbuf(&chn->buf)) ||
 		    (txn->meth == HTTP_METH_CONNECT && txn->status < 300))
 			return DO_PASS;
+		if (txn->status == 206 && ctx->ranged)
+			return conf->range == RANGE_PASS ? DO_PASS :
+			       fail_policy(conf, st, s, "range", "part of a response, as the client asked for");
 	}
 
 	clen = content_length(htxbuf(&chn->buf));
 	if (ctx->res_body.hold == HOLD_NONE) {
 		if (clen > conf->res_max && txn->meth != HTTP_METH_HEAD && txn->status != 304) {
 			if (conf->oversize_fail)
-				return fail_policy(conf, s, "response over response-body-max");
+				return fail_policy(conf, st, s, "oversize", "response over response-body-max");
 			return DO_PASS;
 		}
 		ctx->res_body.hold = HOLD_WAIT;
-		chn->analyse_exp = tick_add(now_ms, conf->timeout);
+		chn->analyse_exp = tick_add(now_ms, st->timeout);
 		ctx->res.page_max = conf->res_max;
-		xngin_xs_connect(conf, &ctx->res, s);
+		xngin_xs_connect(st->grp, &ctx->res, s, 0);
 	}
 
 	if (!collect(&ctx->res_body, chn))
@@ -1473,6 +1974,7 @@ static int response_step(struct xngin_conf *conf, struct xngin_ctx *ctx, struct 
 	    ctx->res_body.data.n > conf->res_max)
 		return oversize(conf, ctx, s, f, chn);
 
+ again:
 	if (ctx->res.state == XS_CONN && xngin_xs_ready(&ctx->res)) {
 		int empty = ctx->res_body.eom && !ctx->res_body.data.n;
 
@@ -1481,12 +1983,14 @@ static int response_step(struct xngin_conf *conf, struct xngin_ctx *ctx, struct 
 		notify_response(&b, conf, s, ctx, clen, xngin_xs_max_payload(&ctx->res));
 		if (b.err || b.n > xngin_xs_max_payload(&ctx->res)) {
 			xbuf_free(&b);
-			return pass_uninspected(conf, ctx, s, f, chn, "response head too large to inspect");
+			return pass_uninspected(conf, ctx, s, f, chn, "head-oversize", "response head too large to inspect");
 		}
 		xngin_xs_send(&ctx->res, XNAP_NOTIFY, empty ? 0 : XNAP_F_HAS_BODY, xstr2(b.p, b.n));
 		xbuf_free(&b);
 		if (empty)
 			ctx->res_body.last_sent = 1;
+		if (!ctx->res_retried)
+			GRP_INC(st->grp, responses);
 		chn->analyse_exp = TICK_ETERNITY;
 	}
 
@@ -1494,21 +1998,28 @@ static int response_step(struct xngin_conf *conf, struct xngin_ctx *ctx, struct 
 	case XS_OPEN:
 		send_body(&ctx->res, &ctx->res_body, 0);
 		if (ctx->res_body.last_sent && !tick_isset(chn->analyse_exp))
-			chn->analyse_exp = tick_add(now_ms, conf->timeout);
+			chn->analyse_exp = tick_add(now_ms, st->timeout);
 		break;
 	case XS_STREAM:
 	case XS_VERDICT:
 		return response_verdict(conf, ctx, s, f, chn);
 	case XS_FAILED:
+		GRP_INC(st->grp, lost);
+		if (retry(st, &ctx->res, &ctx->res_body, &ctx->res_retried, s, chn))
+			goto again;
 		if (ctx->res.committed)
-			return failed(conf, ctx, &ctx->res, s, "agent connection lost during a response");
-		return pass_uninspected(conf, ctx, s, f, chn, "agent connection lost during a response");
+			return failed(conf, st, ctx, &ctx->res, s, "down", "agent connection lost during a response");
+		return pass_uninspected(conf, ctx, s, f, chn, "down", "agent connection lost during a response");
 	default:
 		break;
 	}
 
-	if (tick_is_expired(chn->analyse_exp, now_ms))
-		return pass_uninspected(conf, ctx, s, f, chn, "response verdict timed out");
+	if (tick_is_expired(chn->analyse_exp, now_ms)) {
+		GRP_INC(st->grp, timeouts);
+		if (retry(st, &ctx->res, &ctx->res_body, &ctx->res_retried, s, chn))
+			goto again;
+		return pass_uninspected(conf, ctx, s, f, chn, "timeout", "response verdict timed out");
+	}
 	return DO_WAIT;
 }
 
@@ -1635,7 +2146,7 @@ static int xngin_http_end(struct stream *s, struct filter *f, struct http_msg *m
 	struct xngin_ctx *ctx = f->ctx;
 
 	if ((msg->chn->flags & CF_ISRESP) && ctx->tap.state == XS_OPEN)
-		tap_end(ctx, s, 0);
+		tap_end(ctx, s, "done");
 	if (!(msg->chn->flags & CF_ISRESP) || ctx->res_body.hold != HOLD_REPLAY)
 		return 1;
 	msg->msg_state = HTTP_MSG_DATA;
@@ -1648,7 +2159,7 @@ static int xngin_http_end(struct stream *s, struct filter *f, struct http_msg *m
 /* The first of two filters puts a body back piece by piece, the second would
  * wait for the whole of it first: that never ends.
  */
-static int same_hold(const struct xngin_conf *a, const struct xngin_conf *b)
+int xngin_same_hold(const struct xngin_conf *a, const struct xngin_conf *b)
 {
 	return (a->req_hold && b->req_hold) || (a->res_hold && b->res_hold);
 }
@@ -1664,9 +2175,11 @@ static int xngin_attach(struct stream *s, struct filter *f)
 	LIST_INIT(&ctx->req.wait);
 	LIST_INIT(&ctx->res.wait);
 	LIST_INIT(&ctx->tap.wait);
+	LIST_INIT(&ctx->bg.wait);
 	if (f->flags & FLT_FL_IS_BACKEND_FILTER)
 		for (o = flt_list_start(s, &s->req); o; o = flt_list_next(s, &s->req, o))
-			if (o != f && FLT_ID(o) == xngin_id && same_hold(FLT_CONF(o), FLT_CONF(f)))
+			if (o != f && FLT_ID(o) == xngin_id &&
+			    xngin_same_hold(FLT_CONF(o), FLT_CONF(f)))
 				ctx->clash = 1;
 	return 1;
 }
@@ -1714,7 +2227,9 @@ static void xngin_check_timeouts(struct stream *s, struct filter *f)
 
 	/* whatever became of the copy: a timer left in the past never sleeps */
 	if (tick_is_expired(ctx->tap_exp, now_ms)) {
-		tap_end(ctx, s, XNAP_F_TRUNCATED);
+		if (ctx->tap.state == XS_OPEN)
+			GRP_INC(((struct xngin_conf *)FLT_CONF(f))->res.grp, tap_trunc_timeout);
+		tap_end(ctx, s, "trunc_timeout");
 		ctx->tap_exp = TICK_ETERNITY;
 	}
 	if (tick_is_expired(s->req.analyse_exp, now_ms) ||
@@ -1725,17 +2240,18 @@ static void xngin_check_timeouts(struct stream *s, struct filter *f)
 static void xngin_detach(struct stream *s, struct filter *f)
 {
 	struct xngin_ctx *ctx = f->ctx;
+	int i;
 
 	if (!ctx)
 		return;
-	xngin_xs_close(&ctx->req);
-	xngin_xs_close(&ctx->res);
-	xngin_xs_close(&ctx->tap);
-	xbuf_free(&ctx->req.verdict);
-	xbuf_free(&ctx->req.page);
-	xbuf_free(&ctx->res.verdict);
-	xbuf_free(&ctx->res.page);
-	xbuf_free(&ctx->tap.verdict);
+	xngin_xs_free(&ctx->req);
+	xngin_xs_free(&ctx->res);
+	xngin_xs_free(&ctx->tap);
+	xngin_xs_free(&ctx->bg);
+	for (i = 0; i < ctx->nb_kept; i++)
+		xbuf_free(&ctx->kept[i]);
+	xbuf_free(&ctx->cache_key);
+	xbuf_free(&ctx->ja4h_hdrs);
 	xbuf_free(&ctx->vars);
 	xbuf_free(&ctx->page);
 	xbuf_free(&ctx->req_body.data);
@@ -1748,91 +2264,10 @@ static void xngin_detach(struct stream *s, struct filter *f)
 	f->ctx = NULL;
 }
 
-/************************** configuration **************************/
-
-static int xngin_init(struct proxy *px, struct flt_conf *fconf)
-{
-	struct xngin_conf *conf = fconf->conf;
-	char *err = NULL;
-
-	conf->fe = xngin_conn_proxy("<XNGIN>", &err);
-	if (!conf->fe) {
-		ha_alert("proxy '%s': xngin: %s\n", px->id, err);
-		ha_free(&err);
-		return -1;
-	}
-	fconf->flags |= FLT_CFG_FL_HTX;
-	return 0;
-}
-
-static void free_conf(struct xngin_conf *conf)
-{
-	struct xngin_var *var, *back;
-
-	list_for_each_entry_safe(var, back, &conf->vars, list) {
-		LIST_DELETE(&var->list);
-		lf_expr_deinit(&var->fmt);
-		free(var->name);
-		free(var);
-	}
-	free(conf->be_name);
-	free(conf);
-}
-
-static void xngin_deinit(struct proxy *px, struct flt_conf *fconf)
-{
-	struct xngin_conf *conf = fconf->conf;
-
-	if (!conf)
-		return;
-	if (conf->fe)
-		proxy_drop(conf->fe);
-	free_conf(conf);
-	fconf->conf = NULL;
-}
-
-static int xngin_check(struct proxy *px, struct flt_conf *fconf)
-{
-	struct xngin_conf *conf = fconf->conf;
-	struct flt_conf *other;
-	char *err = NULL;
-
-	if (px->mode != PR_MODE_HTTP) {
-		ha_alert("proxy '%s': the xngin filter needs 'mode http'.\n", px->id);
-		return 1;
-	}
-	conf->be = proxy_be_by_name(conf->be_name);
-	if (!conf->be) {
-		ha_alert("proxy '%s': xngin: no backend named '%s'.\n", px->id, conf->be_name);
-		return 1;
-	}
-	if (conf->be->mode != PR_MODE_TCP) {
-		ha_alert("proxy '%s': xngin: backend '%s' must use 'mode tcp'.\n", px->id, conf->be_name);
-		return 1;
-	}
-	list_for_each_entry(other, &px->filter_configs, list) {
-		if (other != fconf && other->id == xngin_id && same_hold(other->conf, conf)) {
-			ha_alert("proxy '%s': xngin: only one filter can hold requests or responses.\n", px->id);
-			return 1;
-		}
-	}
-	if (conf->tls_inspect && !xngin_tls_check(conf, &err)) {
-		ha_alert("proxy '%s': xngin: %s.\n", px->id, err);
-		ha_free(&err);
-		return 1;
-	}
-	if (!xngin_client_check(conf, &err)) {
-		ha_alert("proxy '%s': xngin: %s.\n", px->id, err);
-		ha_free(&err);
-		return 1;
-	}
-	return 0;
-}
-
-static struct flt_ops xngin_ops = {
-	.init = xngin_init,
-	.deinit = xngin_deinit,
-	.check = xngin_check,
+struct flt_ops xngin_ops = {
+	.init = xngin_conf_init,
+	.deinit = xngin_conf_deinit,
+	.check = xngin_conf_check,
 	.attach = xngin_attach,
 	.detach = xngin_detach,
 	.check_timeouts = xngin_check_timeouts,
@@ -1844,178 +2279,3 @@ static struct flt_ops xngin_ops = {
 	.http_payload = xngin_http_payload,
 	.http_end = xngin_http_end,
 };
-
-/* filter xngin agent <backend> [timeout <time>] [fail open|close]
- *              [request-body hold|off] [request-body-max <size>]
- *              [request-oversize deny|pass]
- *              [response hold|tap|off] [response-body-max <size>]
- *              [response-oversize pass|fail]
- *              [tls-inspect] [tcp-inspect] [ja4h-inspect] [h2-inspect]
- *              [var <name> <log-format>]...
- */
-static int parse_var(struct xngin_conf *conf, struct proxy *px, const char *name, const char *fmt,
-                     char **err)
-{
-	struct xngin_var *var = calloc(1, sizeof(*var));
-	int cap = 0;
-
-	if (!var || !(var->name = strdup(name))) {
-		free(var);
-		memprintf(err, "out of memory");
-		return 0;
-	}
-	lf_expr_init(&var->fmt);
-	LIST_APPEND(&conf->vars, &var->list);
-	if (px->cap & PR_CAP_FE)
-		cap |= SMP_VAL_FE_HRQ_HDR | SMP_VAL_FE_HRS_HDR;
-	if (px->cap & PR_CAP_BE)
-		cap |= SMP_VAL_BE_HRQ_HDR | SMP_VAL_BE_HRS_HDR;
-	px->conf.args.ctx = ARGC_LOG;
-	return parse_logformat_string(fmt, px, &var->fmt, LOG_OPT_NONE, cap, err);
-}
-
-static int xngin_parse(char **args, int *cur_arg, struct proxy *px, struct flt_conf *fconf,
-                       char **err, void *private)
-{
-	struct xngin_conf *conf = calloc(1, sizeof(*conf));
-	int i = *cur_arg + 1;
-	const char *res;
-
-	if (!conf) {
-		memprintf(err, "out of memory");
-		return -1;
-	}
-	LIST_INIT(&conf->vars);
-	conf->px = px;
-	conf->timeout = 1000;
-	conf->req_max = 64 * 1024;
-	conf->res_max = 1024 * 1024;
-
-	for (; *args[i]; i++) {
-		const char *key = args[i], *val = args[i + 1];
-
-		int *flag = strcmp(key, "tls-inspect") == 0 ? &conf->tls_inspect :
-		            strcmp(key, "tcp-inspect") == 0 ? &conf->tcp_inspect :
-		            strcmp(key, "ja4h-inspect") == 0 ? &conf->ja4h_inspect :
-		            strcmp(key, "h2-inspect") == 0 ? &conf->h2_inspect : NULL;
-
-		if (flag) {
-			*flag = 1;
-			continue;
-		}
-		if (strcmp(key, "var") == 0) {
-			if (!*val || !*args[i + 2]) {
-				memprintf(err, "'var' expects a name and a format");
-				goto fail;
-			}
-			if (!parse_var(conf, px, val, args[i + 2], err)) {
-				memprintf(err, "var '%s': %s", val, *err ? *err : "");
-				goto fail;
-			}
-			i += 2;
-			continue;
-		}
-		if (!*val) {
-			memprintf(err, "'%s' expects a value", key);
-			goto fail;
-		}
-		i++;
-		if (strcmp(key, "agent") == 0) {
-			free(conf->be_name);
-			conf->be_name = strdup(val);
-			if (!conf->be_name) {
-				memprintf(err, "out of memory");
-				goto fail;
-			}
-		}
-		else if (strcmp(key, "timeout") == 0) {
-			res = parse_time_err(val, &conf->timeout, TIME_UNIT_MS);
-			if (res || !conf->timeout) {
-				memprintf(err, "invalid timeout '%s'", val);
-				goto fail;
-			}
-		}
-		else if (strcmp(key, "fail") == 0 && strcmp(val, "open") == 0)
-			conf->fail_open = 1;
-		else if (strcmp(key, "fail") == 0 && strcmp(val, "close") == 0)
-			conf->fail_open = 0;
-		else if (strcmp(key, "request-body") == 0 && strcmp(val, "hold") == 0)
-			conf->req_hold = 1;
-		else if (strcmp(key, "request-body") == 0 && strcmp(val, "off") == 0)
-			conf->req_hold = 0;
-		else if (strcmp(key, "request-oversize") == 0 && strcmp(val, "pass") == 0)
-			conf->req_pass = 1;
-		else if (strcmp(key, "request-oversize") == 0 && strcmp(val, "deny") == 0)
-			conf->req_pass = 0;
-		else if (strcmp(key, "response") == 0 &&
-		         (strcmp(val, "hold") == 0 || strcmp(val, "tap") == 0 || strcmp(val, "off") == 0)) {
-			conf->res_hold = strcmp(val, "hold") == 0;
-			conf->res_tap = strcmp(val, "tap") == 0;
-		}
-		else if (strcmp(key, "response-oversize") == 0 && strcmp(val, "fail") == 0)
-			conf->oversize_fail = 1;
-		else if (strcmp(key, "response-oversize") == 0 && strcmp(val, "pass") == 0)
-			conf->oversize_fail = 0;
-		else if (strcmp(key, "request-body-max") == 0 || strcmp(key, "response-body-max") == 0) {
-			unsigned int *max = key[2] == 'q' ? &conf->req_max : &conf->res_max;
-
-			res = parse_size_err(val, max);
-			if (res || *max > 1024 * 1024 * 1024) {
-				memprintf(err, "invalid size '%s'", val);
-				goto fail;
-			}
-		}
-		else {
-			memprintf(err, "unexpected '%s %s'", key, val);
-			goto fail;
-		}
-	}
-	if (!conf->be_name) {
-		memprintf(err, "'agent <backend>' is missing");
-		goto fail;
-	}
-
-	*cur_arg = i;
-	fconf->id = xngin_id;
-	fconf->ops = &xngin_ops;
-	fconf->conf = conf;
-	return 0;
-
- fail:
-	free_conf(conf);
-	return -1;
-}
-
-/* the bind lines have their SSL contexts only by now */
-static int xngin_post_check(void)
-{
-	struct flt_conf *fconf;
-	struct xngin_conf *conf;
-	struct proxy *px;
-	char *err = NULL;
-	int ret = ERR_NONE;
-
-	list_for_each_entry(px, &main_proxies, el) {
-		list_for_each_entry(fconf, &px->filter_configs, list) {
-			conf = fconf->conf;
-			if (fconf->id != xngin_id || !conf->tls_inspect)
-				continue;
-			if (!xngin_tls_enable(conf, &err)) {
-				ha_alert("proxy '%s': xngin: %s.\n", px->id, err);
-				ha_free(&err);
-				ret |= ERR_ALERT | ERR_FATAL;
-			}
-		}
-	}
-	return ret;
-}
-
-REGISTER_POST_CHECK(xngin_post_check);
-
-static struct flt_kw_list xngin_kws = { "XNGIN", { }, {
-	{ "xngin", xngin_parse, NULL },
-	{ NULL, NULL, NULL },
-}};
-
-INITCALL1(STG_REGISTER, flt_register_keywords, &xngin_kws);
-REGISTER_BUILD_OPTS("Built with the xngin filter (XNAP v2)");

@@ -11,9 +11,8 @@ from lab import client_ctx
 from test_agents import NGX, Nginx
 
 pytestmark = pytest.mark.skipif(not (NGX / "nginx").exists(), reason="scripts/build-nginx.sh first")
-FIELDS = ("ja4", "ja4one", "ja4h", "ja4t", "h2-fp", "h3-fp", "tls-version", "alpn", "sni", "http-version", "method",
+FIELDS = ("ja4", "ja4one", "ja4h", "ja4h-raw", "ja4l", "quic-tps", "quic-gir", "fp-skipped", "ja4t", "h2-fp", "h3-fp", "tls-version", "alpn", "sni", "http-version", "method",
           "uri", "host", "scheme", "src-ip", "dst-ip")
-NOT_HERE = {"ja4one"}
 
 
 class Fp(Nginx):
@@ -40,7 +39,13 @@ def pair(tmp_path_factory, stack, certs):
 def seen(s, client, n):
     client(s)
     kv = dict(s.stats(lambda st: st["notifies"] >= n)["last_request"])
-    return {f: str(kv[f]) for f in FIELDS if f in kv and f not in NOT_HERE}
+    out = {f: str(kv[f]) for f in FIELDS if f in kv}
+    if "ja4l" in out:                   # the time differs, the TTL does not
+        rtt, out["ja4l"] = out["ja4l"].split("_")
+        assert 0 <= int(rtt) < 10**6
+    if "quic-tp" in kv:                 # connection ids and GREASE differ
+        out["quic-tp"] = len(kv["quic-tp"]["bin"])
+    return out
 
 
 def curl(*args):
@@ -88,12 +93,7 @@ def test_same_client_same_fields(pair, name, client):
     if name.startswith("curl h3") and ("h3-fp" in a) != ("h3-fp" in b):
         # a client's SETTINGS can come behind its request: ask again
         a, b = seen(ours, client, 2), seen(theirs, client, 2)
-    if a["http-version"] == "3.0":
-        # JA4H is as in Angie, which counts :authority as a last header "host";
-        # nginx 1.31 does so for HTTP/2 only
-        ours_h, theirs_h = a.pop("ja4h"), b.pop("ja4h")
-        assert int(ours_h[6:8]) == int(theirs_h[6:8]) + 1 and ours_h[8:12] == theirs_h[8:12]
-        assert ours_h.split("_")[2:] == theirs_h.split("_")[2:]
     assert a == b
-    assert {"ja4", "h2-fp", "alpn", "ja4h", "ja4t"} & set(a)
+    assert {"ja4", "ja4one", "ja4l", "alpn", "ja4h", "ja4h-raw"} - {"alpn"} <= set(a)
+    assert ("quic-tps" in a) == ("quic-tp" in a) == (a["http-version"] == "3.0")
     assert ("h2-fp" in a) == (a["http-version"] == "2.0") and ("h3-fp" in a) == (a["http-version"] == "3.0")

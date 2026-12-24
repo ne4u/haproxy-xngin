@@ -167,11 +167,11 @@ static size_t split_cookies(struct xstr v, struct cookie *c, size_t n, size_t ma
  * order. HAProxy makes a "host" of an HTTP/2 or HTTP/3 client's :authority; it is
  * not a header the client sent. Returns 0 when out of memory.
  */
-int xngin_ja4h(struct xstr method, int major, int minor, struct xstr headers,
-               char out[XNGIN_JA4H_LEN + 1])
+int xngin_ja4h(struct xstr method, int major, int minor, struct xstr headers, int h3_host,
+               char out[XNGIN_JA4H_LEN + 1], struct xbuf *raw, const struct xnap_filter *f)
 {
 	struct xstr in = headers, name, lang = { 0 };
-	struct xbuf names = { 0 }, fields = { 0 }, pairs = { 0 };
+	struct xbuf names = { 0 }, shown = { 0 }, fields = { 0 }, pairs = { 0 };
 	char h1[13], h2[13], h3[13], lc[5] = "0000";
 	struct cookie *c = NULL;
 	size_t n = 0, nc = 0, i;
@@ -201,14 +201,24 @@ int xngin_ja4h(struct xstr method, int major, int minor, struct xstr headers,
 		if (n++)
 			xbuf_put(&names, ",", 1);
 		xbuf_put(&names, name.p, name.n);
+		if (raw && xnap_hdr_pass(f, name)) {
+			if (shown.n)
+				xbuf_put(&shown, ",", 1);
+			xbuf_put(&shown, name.p, name.n);
+		}
 	}
-	/* HTTP/2 and 3 have :authority. Angie makes a header of it that comes
-	 * last, HAProxy one that comes first; lists of JA4H from there hold here.
+	/* HTTP/2 and 3 have :authority. nginx makes a header of it that comes
+	 * last, HAProxy one that comes first. For HTTP/3 only Angie does.
 	 */
-	if (host) {
+	if (host && (major == 2 || h3_host)) {
 		if (n++)
 			xbuf_put(&names, ",", 1);
 		xbuf_put(&names, "host", 4);
+		if (raw && xnap_hdr_pass(f, xstr2("host", 4))) {
+			if (shown.n)
+				xbuf_put(&shown, ",", 1);
+			xbuf_put(&shown, "host", 4);
+		}
 	}
 	if (nc)
 		qsort(c, nc, sizeof(*c), cmp_cookie);
@@ -226,8 +236,20 @@ int xngin_ja4h(struct xstr method, int major, int minor, struct xstr headers,
 		snprintf(out, XNGIN_JA4H_LEN + 1, "%.2s%u%u%c%c%02u%.4s_%.12s_%.12s_%.12s", method_code(method),
 		         (unsigned int)major % 10, (unsigned int)minor % 10, cookie ? 'c' : 'n', referer ? 'r' : 'n',
 		         (unsigned int)(n > 99 ? 99 : n) % 100, lc, h1, h2, h3);
+	if (ok && raw && xnap_hdr_pass(f, xstr2("cookie", 6))) {
+		xbuf_put(raw, out, 12);
+		xbuf_put(raw, "_", 1);
+		xbuf_put(raw, shown.p, shown.n);
+		xbuf_put(raw, "_", 1);
+		xbuf_put(raw, fields.p, fields.n);
+		xbuf_put(raw, "_", 1);
+		xbuf_put(raw, pairs.p, pairs.n);
+		if (shown.err)
+			raw->n = 0;
+	}
 	free(c);
 	xbuf_free(&names);
+	xbuf_free(&shown);
 	xbuf_free(&fields);
 	xbuf_free(&pairs);
 	return ok;
@@ -304,6 +326,15 @@ int xngin_ja4t(const uint8_t *p, size_t n, char out[XNGIN_JA4T_MAX])
 	snprintf(out, XNGIN_JA4T_MAX, scale ? "%u_%.*s_%02u_%u" : "%u_%.*s_%02u_00",
 	         (unsigned int)be_num(p + 14, 2), (int)kinds.n, kinds.txt, mss, scale);
 	return 1;
+}
+
+int xngin_syn_ttl(const uint8_t *p, size_t n)
+{
+	if (n >= 20 && p[0] >> 4 == 4)
+		return p[8];
+	if (n >= 40 && p[0] >> 4 == 6)
+		return p[7];
+	return -1;
 }
 
 /************************** HTTP/2 and HTTP/3 **************************/
@@ -402,6 +433,75 @@ static int quic_int(const uint8_t **p, const uint8_t *end, uint64_t *v)
 		return 0;
 	*v = be_num(*p, n) & (((uint64_t)1 << (8 * n - 2)) - 1);
 	*p += n;
+	return 1;
+}
+
+/* skips a vector with a length of <bytes> bytes; 0 when it is cut */
+static int skip_vec(const uint8_t **p, const uint8_t *end, size_t bytes)
+{
+	uint64_t n;
+
+	if ((size_t)(end - *p) < bytes)
+		return 0;
+	n = be_num(*p, bytes);
+	*p += bytes;
+	if (n > (uint64_t)(end - *p))
+		return 0;
+	*p += n;
+	return 1;
+}
+
+int xngin_quic_tp(struct xstr hello, struct xstr *tp, char ids[XNGIN_QUIC_TPS_MAX + 1], int *gir)
+{
+	const uint8_t *p = (const uint8_t *)hello.p, *end = p + hello.n, *next;
+	struct list_txt l = { .cap = XNGIN_QUIC_TPS_MAX, .sep = ',' };
+	int cut = 0, found = 0;
+	uint64_t id, n;
+	char txt[24];
+	size_t was;
+
+	*gir = 0;
+	ids[0] = 0;
+	*tp = xstr2(NULL, 0);
+	if (hello.n < 4 + 2 + 32)
+		return 0;
+	p += 4 + 2 + 32;
+	if (!skip_vec(&p, end, 1) || !skip_vec(&p, end, 2) || !skip_vec(&p, end, 1))
+		return 0;
+	next = p;
+	if (!skip_vec(&next, end, 2))
+		return 0;
+	p += 2;
+	end = next;
+	while (end - p >= 4 && !found) {
+		found = be_num(p, 2) == 0x0039;
+		p += 2;
+		next = p;
+		if (!skip_vec(&next, end, 2))
+			return 0;
+		if (found) {
+			p += 2;
+			end = next;
+			break;
+		}
+		p = next;
+	}
+	if (!found)
+		return 0;
+	*tp = xstr2(p, end - p);
+	while (p < end && quic_int(&p, end, &id) && quic_int(&p, end, &n) && n <= (uint64_t)(end - p)) {
+		p += n;
+		if (id == 0x3127)
+			*gir = 1;
+		if (cut)
+			continue;
+		snprintf(txt, sizeof(txt), "%llu", (unsigned long long)id);
+		was = l.n;
+		list_add(&l, id >= 27 && (id - 27) % 31 == 0 ? "GREASE" : txt);
+		cut = l.n == was;       /* a prefix of the list, not a selection */
+	}
+	memcpy(ids, l.txt, l.n);
+	ids[l.n] = 0;
 	return 1;
 }
 

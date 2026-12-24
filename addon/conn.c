@@ -1,20 +1,23 @@
 /* The connection to the agent.
  *
- * One applet per thread and filter declaration keeps one connection open and
+ * One applet per thread and group of agents keeps one connection open and
  * multiplexes all of that thread's XNAP streams over it. The applet's stream
- * uses the configured backend, so connecting, TLS, health checks, name
- * resolution and load balancing are HAProxy's own.
+ * uses the group's backend, so connecting, TLS, health checks, name resolution
+ * and load balancing are HAProxy's own. When an agent fails a stream, a second
+ * connection goes to another one for the retry, and closes when unused.
  */
-#include <arpa/inet.h>
 #include <string.h>
 
 #include <haproxy/api.h>
 #include <haproxy/applet.h>
+#include <haproxy/backend.h>
+#include <haproxy/clock.h>
 #include <haproxy/frontend.h>
 #include <haproxy/global.h>
 #include <haproxy/log.h>
 #include <haproxy/proxy.h>
 #include <haproxy/sc_strm.h>
+#include <haproxy/server.h>
 #include <haproxy/stconn.h>
 #include <haproxy/stream.h>
 #include <haproxy/task.h>
@@ -26,11 +29,11 @@
 #define HELLO_TIMEOUT   5000    /* ms for the agent to answer our hello */
 #define HOUSEKEEPING    1000    /* ms between looks at an idle connection */
 #define MAX_STREAMS     4096
-#define MAX_BAN_TTL     86400   /* s */
+#define ALT_IDLE        10000   /* ms after which an unused second connection closes */
 #define TAP_QUEUE       (4U << 20) /* unsent bytes at which copies stop */
 
 struct xngin_conn {
-	struct xngin_conf *conf;
+	struct xngin_group *grp;
 	struct appctx *appctx;
 	struct eb_root streams;         /* XS_OPEN, XS_STREAM */
 	struct list waiters;            /* XS_CONN */
@@ -43,31 +46,47 @@ struct xngin_conn {
 	size_t max_frame;
 	int hello_exp;
 	int seen;                       /* when the agent was last heard of */
+	struct server *want;            /* connect to this one; only until it does */
+	int used;                       /* when a stream last came or went */
+	unsigned int ctl_sec, ctl_nb;   /* CONTROL frames in the current second */
 	unsigned int ready:1;           /* AGENT_HELLO received */
 	unsigned int closing:1;         /* takes no new stream */
 	unsigned int broken:1;          /* protocol error or no memory */
+	unsigned int alt:1;             /* the second one */
 };
 
 static struct applet xngin_applet;
 
 #define CAPS_DEFAULT 0          /* of an agent that does not say */
-#define OUR_CAPS (XNAP_CAP_BODY | XNAP_CAP_ASYNC | XNAP_CAP_RESP | XNAP_CAP_PUSH)
+#define OUR_CAPS (XNAP_CAP_BODY | XNAP_CAP_ASYNC | XNAP_CAP_VCACHE | XNAP_CAP_RESP | XNAP_CAP_PUSH)
 
 static void xs_wake(struct xngin_xstream *xs, enum xngin_xs state)
 {
 	xs->state = state;
 	if (state != XS_STREAM)
 		xs->conn = NULL;
-	if (!xs->tap)
+	if (!xs->detached)
 		task_wakeup(xs->strm->task, TASK_WOKEN_MSG);
+	else if (xs->landed)
+		xs->landed(xs);
+}
+
+/* the agent of <c>, once HAProxy has chosen it */
+static struct server *conn_srv(const struct xngin_conn *c)
+{
+	return objt_server(appctx_strm(c->appctx)->target);
 }
 
 /* no new stream may use <c> from now on */
 static void conn_detach(struct xngin_conn *c)
 {
+	if (c->ready && !c->closing)
+		GRP_DEC(c->grp, conns);
 	c->closing = 1;
-	if (c->conf->conns[tid] == c)
-		c->conf->conns[tid] = NULL;
+	if (c->grp->conns[tid].main == c)
+		c->grp->conns[tid].main = NULL;
+	if (c->grp->conns[tid].alt == c)
+		c->grp->conns[tid].alt = NULL;
 }
 
 static void conn_fail_streams(struct xngin_conn *c)
@@ -150,6 +169,8 @@ static int conn_agent_hello(struct xngin_conn *c, struct xstr in)
 		return 0;
 
 	c->ready = 1;
+	if (!c->closing)
+		GRP_INC(c->grp, conns);
 	list_for_each_entry_safe(xs, back, &c->waiters, wait) {
 		if (nb++ < c->max_streams) {
 			task_wakeup(xs->strm->task, TASK_WOKEN_MSG);
@@ -161,60 +182,12 @@ static int conn_agent_hello(struct xngin_conn *c, struct xstr in)
 	return 1;
 }
 
-/* the address of a ban: binary, or as text */
-static void ban_ip(struct xval v, unsigned int ttl)
-{
-	char txt[INET6_ADDRSTRLEN];
-	uint8_t ip[16];
-
-	if (v.type == XNAP_T_IPV4 || v.type == XNAP_T_IPV6) {
-		xngin_ban_ip(v.s.p, v.type == XNAP_T_IPV6, ttl);
-		return;
-	}
-	if (v.type != XNAP_T_STR || !v.s.n || v.s.n >= sizeof(txt))
-		return;
-	memcpy(txt, v.s.p, v.s.n);
-	txt[v.s.n] = 0;
-	if (inet_pton(AF_INET, txt, ip) == 1)
-		xngin_ban_ip(ip, 0, ttl);
-	else if (inet_pton(AF_INET6, txt, ip) == 1)
-		xngin_ban_ip(ip, 1, ttl);
-}
-
-/* bans; an operation we do not know, or one that is malformed, is dropped */
-static void conn_control(struct xstr in)
-{
-	struct xstr name, op = { 0 }, ja4 = { 0 };
-	struct xval v, ip = { 0 };
-	uint64_t ttl = 300;
-	int ret;
-
-	while ((ret = xnap_kv_next(&in, &name, &v)) > 0) {
-		if (v.type == XNAP_T_STR && xstr_eq(name, "op"))
-			op = v.s;
-		else if (v.type == XNAP_T_STR && xstr_eq(name, "ja4"))
-			ja4 = v.s;
-		else if (xstr_eq(name, "ip"))
-			ip = v;
-		else if (xstr_eq(name, "ttl")) {
-			if (v.type != XNAP_T_UINT32 && v.type != XNAP_T_UINT64)
-				return;
-			ttl = MIN(v.u, MAX_BAN_TTL);
-		}
-	}
-	if (ret < 0)
-		return;
-	if (xstr_eq(op, "ban-ja4"))
-		xngin_ban(XNGIN_BAN_JA4, ja4, ttl);
-	else if (xstr_eq(op, "ban-ip"))
-		ban_ip(ip, ttl);
-}
-
 /* the agent is done with <xs>, or we are with the agent */
 static void stream_end(struct xngin_conn *c, struct xngin_xstream *xs, enum xngin_xs state)
 {
 	eb64_delete(&xs->node);
 	c->nb_streams--;
+	c->used = now_ms;
 	xs_wake(xs, state);
 }
 
@@ -232,10 +205,11 @@ static void stream_verdict(struct xngin_conn *c, struct xngin_xstream *xs, struc
 		stream_drop(c, xs);            /* one is all it may send */
 		return;
 	}
+	xs->rtt_us = (now_mono_time() - xs->sent_at) / 1000;
 	xbuf_put(&xs->verdict, payload.p, payload.n);
 	if (xs->verdict.err)
 		stream_end(c, xs, XS_FAILED);
-	else if (!xs->tap && xnap_verdict_get(payload, &v) >= 0 && v.body_stream &&
+	else if (!xs->detached && xnap_verdict_get(payload, &v) >= 0 && v.body_stream &&
 	         (v.action == XNAP_ACT_ALLOW || v.action == XNAP_ACT_DENY)) {
 		xs->committed = v.action;
 		xs->progress = 1;
@@ -250,8 +224,8 @@ static void stream_body(struct xngin_conn *c, struct xngin_xstream *xs, const st
 	if (xs->state != XS_STREAM)
 		return;
 	if (f->payload.n > xs->page_max - xs->page.n) {
-		send_log(c->conf->px, LOG_WARNING, "xngin: body streamed by agent %s is over its limit\n",
-		         c->conf->be->id);
+		send_log(c->grp->log, LOG_WARNING, "xngin: body streamed by agent %s is over its limit\n",
+		         c->grp->name);
 		stream_drop(c, xs);
 		return;
 	}
@@ -272,6 +246,8 @@ static int conn_frame(struct xngin_conn *c, const struct xnap_frame *f)
 	struct xngin_xstream *xs;
 	struct eb64_node *node;
 
+	if (!c->ready && f->type == XNAP_CONTROL)
+		return 1;
 	if (!c->ready && f->type != XNAP_AGENT_HELLO)
 		return 0;
 
@@ -299,7 +275,14 @@ static int conn_frame(struct xngin_conn *c, const struct xnap_frame *f)
 		return 1;
 
 	case XNAP_CONTROL:
-		conn_control(f->payload);
+		if (c->ctl_sec != now_ms / 1000) {
+			c->ctl_sec = now_ms / 1000;
+			c->ctl_nb = 0;
+		}
+		if (c->grp->control_rate && c->ctl_nb++ >= c->grp->control_rate)
+			xngin_group_drop(c->grp, "over 'control-rate='");
+		else
+			xngin_group_control(c->grp, f->payload);
 		return 1;
 
 	case XNAP_DISCON:
@@ -322,8 +305,8 @@ static void conn_parse(struct xngin_conn *c)
 		if (ret == 0)
 			break;
 		if (ret < 0 || !conn_frame(c, &f)) {
-			send_log(c->conf->px, LOG_ERR, "xngin: protocol error from agent %s, closing\n",
-			         c->conf->be->id);
+			send_log(c->grp->log, LOG_ERR, "xngin: protocol error from agent %s, closing\n",
+			         c->grp->name);
 			c->broken = 1;
 			break;
 		}
@@ -363,7 +346,7 @@ static void xngin_applet_fct(struct appctx *appctx)
 		c->broken = 1;
 
 	if (!c->broken && !c->ready && tick_is_expired(c->hello_exp, now_ms)) {
-		send_log(c->conf->px, LOG_ERR, "xngin: no hello from agent %s\n", c->conf->be->id);
+		send_log(c->grp->log, LOG_ERR, "xngin: no hello from agent %s\n", c->grp->name);
 		c->broken = 1;
 	}
 
@@ -390,7 +373,8 @@ static void xngin_applet_fct(struct appctx *appctx)
 			applet_have_more_data(appctx);
 	}
 
-	if (stopping && !c->nb_streams && LIST_ISEMPTY(&c->waiters))
+	if (!c->nb_streams && LIST_ISEMPTY(&c->waiters) &&
+	    (stopping || (c->alt && tick_is_expired(tick_add(c->used, ALT_IDLE), now_ms))))
 		conn_detach(c);
 	if (c->broken ||
 	    (c->closing && !c->nb_streams && !c->out.n && LIST_ISEMPTY(&c->waiters))) {
@@ -415,11 +399,16 @@ static int xngin_applet_init(struct appctx *appctx)
 	struct xngin_conn *c = appctx->svcctx;
 	struct stream *s;
 
-	if (appctx_finalize_startup(appctx, c->conf->fe, &BUF_NULL) == -1)
+	if (appctx_finalize_startup(appctx, c->grp->fe, &BUF_NULL) == -1)
 		return -1;
 	s = appctx_strm(appctx);
-	if (!stream_set_backend(s, c->conf->be))
+	if (!stream_set_backend(s, c->grp->be))
 		return -1;
+	if (c->want) {
+		s->flags |= SF_DIRECT | SF_ASSIGNED;
+		stream_set_srv_target(s, c->want);
+		c->want = NULL;
+	}
 	s->do_log = NULL;
 	s->uniq_id = 0;
 	/* an agent that closes is gone: there is no half-closed state */
@@ -463,14 +452,18 @@ static struct applet xngin_applet = {
 	.destroy = xngin_applet_destroy,
 };
 
-static struct xngin_conn *agent_conn_new(struct xngin_conf *conf)
+/* <want>: a server, for a second connection; NULL: the backend chooses */
+static struct xngin_conn *agent_conn_new(struct xngin_group *grp, struct server *want)
 {
 	struct xngin_conn *c = calloc(1, sizeof(*c));
 	struct appctx *appctx;
 
 	if (!c)
 		return NULL;
-	c->conf = conf;
+	c->grp = grp;
+	c->want = want;
+	c->alt = want != NULL;
+	c->used = now_ms;
 	c->streams = EB_ROOT;
 	c->next_sid = 1;
 	c->max_frame = XNAP_MAX_FRAME;
@@ -490,7 +483,10 @@ static struct xngin_conn *agent_conn_new(struct xngin_conf *conf)
 		appctx_free_on_early_error(appctx);     /* frees <c> */
 		return NULL;
 	}
-	conf->conns[tid] = c;
+	if (c->alt)
+		grp->conns[tid].alt = c;
+	else
+		grp->conns[tid].main = c;
 	conn_hello(c);
 	return c;
 }
@@ -518,42 +514,131 @@ struct proxy *xngin_conn_proxy(const char *id, char **err)
 	return fe;
 }
 
+/* an agent other than <bad> that takes connections, or NULL */
+static struct server *other_server(struct xngin_group *grp, const void *bad)
+{
+	struct server *srv, *best = NULL;
+	int backup, seen = 0;
+
+	for (backup = 0; backup < 2 && !best; backup++)
+		list_for_each_entry(srv, &grp->be->servers, el_px)
+			if (srv != bad && srv_currently_usable(srv) &&
+			    !!(srv->flags & SRV_F_BACKUP) == backup && ha_random32() % ++seen == 0)
+				best = srv;
+	return best;
+}
+
+/* where to send a stream that <bad> failed: elsewhere, if there is another */
+static struct xngin_conn *retry_conn(struct xngin_group *grp, const void *bad)
+{
+	struct xngin_conn *c = grp->conns[tid].alt;
+	struct server *srv;
+
+	if (c && conn_srv(c) != bad)
+		return c;
+	if (c)
+		conn_detach(c);
+	c = grp->conns[tid].main;
+	if (c && conn_srv(c) && conn_srv(c) != bad)
+		return c;
+	srv = other_server(grp, bad);
+	return srv ? agent_conn_new(grp, srv) : c ? c : agent_conn_new(grp, NULL);
+}
+
+static void xs_attach(struct xngin_xstream *xs, struct xngin_conn *c, struct stream *s)
+{
+	xs->strm = s;
+	xs->conn = c;
+	xs->state = XS_CONN;
+	LIST_APPEND(&c->waiters, &xs->wait);
+	c->used = now_ms;
+}
+
 /* Attaches <xs> to this thread's agent connection, opened when there is none.
  * The stream's task is woken when the connection becomes ready or fails.
+ * <retry>: preferably not to the agent it was sent to before.
  */
-int xngin_xs_connect(struct xngin_conf *conf, struct xngin_xstream *xs, struct stream *s)
+int xngin_xs_connect(struct xngin_group *grp, struct xngin_xstream *xs, struct stream *s, int retry)
 {
-	struct xngin_conn *c = conf->conns[tid];
+	struct xngin_conn *c = grp->conns[tid].main;
 
-	xs->strm = s;
-	if (!c)
-		c = agent_conn_new(conf);
+	if (retry)
+		c = retry_conn(grp, xs->srv);
+	else if (!c)
+		c = agent_conn_new(grp, NULL);
 	if (!c || (c->ready && c->nb_streams >= c->max_streams)) {
 		xs->state = XS_FAILED;
 		return 0;
 	}
-	xs->conn = c;
-	xs->state = XS_CONN;
-	LIST_APPEND(&c->waiters, &xs->wait);
+	xs_attach(xs, c, s);
 	return 1;
 }
 
 /* For a copy nobody waits for: only over a connection that is there and has
  * room, and never so many that requests go without.
  */
-int xngin_xs_tap(struct xngin_conf *conf, struct xngin_xstream *xs, struct stream *s)
+int xngin_xs_tap(struct xngin_group *grp, struct xngin_xstream *xs, struct stream *s)
 {
 	const uint64_t need = XNAP_CAP_RESP | XNAP_CAP_ASYNC | XNAP_CAP_BODY;
-	struct xngin_conn *c = conf->conns[tid];
+	struct xngin_conn *c = grp->conns[tid].main;
 
+	if (!c)
+		agent_conn_new(grp, NULL);
 	if (!c || !c->ready || (c->caps & need) != need || c->nb_streams >= c->max_streams / 2)
 		return 0;
-	xs->strm = s;
-	xs->conn = c;
-	xs->tap = 1;
-	xs->state = XS_CONN;
-	LIST_APPEND(&c->waiters, &xs->wait);
+	xs->detached = 1;
+	xs_attach(xs, c, s);
 	return !xngin_xs_congested(xs);
+}
+
+/* For a request that does not wait: over a connection that is there. Without
+ * one it opens one, for the next. <landed> is called when the stream has ended.
+ */
+int xngin_xs_async(struct xngin_group *grp, struct xngin_xstream *xs, struct stream *s,
+                   void (*landed)(struct xngin_xstream *), void *owner)
+{
+	struct xngin_conn *c = grp->conns[tid].main;
+
+	if (!c)
+		agent_conn_new(grp, NULL);
+	if (!c || !c->ready || !(c->caps & XNAP_CAP_ASYNC) || c->nb_streams >= c->max_streams ||
+	    c->out.n - c->out_pos > TAP_QUEUE)
+		return 0;
+	xs->detached = 1;
+	xs->landed = landed;
+	xs->owner = owner;
+	xs_attach(xs, c, s);
+	return 1;
+}
+
+static struct task *xs_expired(struct task *t, void *context, unsigned int state)
+{
+	struct xngin_xstream *xs = context;
+
+	if (!tick_is_expired(t->expire, now_ms))
+		return t;
+	xs->timer = NULL;
+	task_destroy(t);
+	if (xs->state == XS_OPEN) {
+		xs->error = "timeout";
+		xngin_xs_close(xs);
+		if (xs->landed)
+			xs->landed(xs);
+	}
+	return NULL;
+}
+
+/* gives the agent <ms> for the verdict of an asynchronous stream */
+int xngin_xs_expire(struct xngin_xstream *xs, unsigned int ms)
+{
+	xs->timer = task_new_here();
+	if (!xs->timer)
+		return 0;
+	xs->timer->process = xs_expired;
+	xs->timer->context = xs;
+	xs->timer->expire = tick_add(now_ms, ms);
+	task_queue(xs->timer);
+	return 1;
 }
 
 int xngin_xs_ready(const struct xngin_xstream *xs)
@@ -590,6 +675,10 @@ int xngin_xs_send(struct xngin_xstream *xs, uint8_t type, uint32_t flags, struct
 		c->nb_streams++;
 		xs->fid = 0;
 		xs->state = XS_OPEN;
+		xs->srv = conn_srv(c);
+		xs->sent_at = now_mono_time();
+		snprintf(xs->agent, sizeof(xs->agent), "%s/%s", c->grp->name,
+		         xs->srv ? ((const struct server *)xs->srv)->id : "-");
 	}
 	conn_put(c, type, flags, xs->node.key, xs->fid++, payload);
 	return !c->broken;
@@ -604,6 +693,7 @@ static void xs_close(struct xngin_xstream *xs, int abort)
 	else if (xs->state == XS_OPEN || xs->state == XS_STREAM) {
 		eb64_delete(&xs->node);
 		c->nb_streams--;
+		c->used = now_ms;
 		if (abort)
 			conn_put(c, XNAP_ABORT, 0, xs->node.key, xs->fid++, xstr2(NULL, 0));
 	}
@@ -621,4 +711,27 @@ void xngin_xs_close(struct xngin_xstream *xs)
 void xngin_xs_done(struct xngin_xstream *xs)
 {
 	xs_close(xs, 0);
+}
+
+/* a closed <xs> becomes one that was never used; it still knows its agent */
+void xngin_xs_reset(struct xngin_xstream *xs)
+{
+	if (xs->timer) {
+		task_destroy(xs->timer);
+		xs->timer = NULL;
+	}
+	xs->state = XS_IDLE;
+	xs->fid = 0;
+	xs->verdict.n = xs->page.n = 0;
+	xs->committed = xs->progress = xs->detached = 0;
+	xs->landed = NULL;
+	xs->error = NULL;
+}
+
+void xngin_xs_free(struct xngin_xstream *xs)
+{
+	xngin_xs_close(xs);
+	xngin_xs_reset(xs);
+	xbuf_free(&xs->verdict);
+	xbuf_free(&xs->page);
 }

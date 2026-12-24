@@ -33,7 +33,7 @@ class Verdict(C.Structure):
                 ("body_stream", C.c_int), ("status", C.c_int64), ("score", C.c_int64)] + [
         (n, Str) for n in ("body", "content_type", "location", "reason", "hdr_set", "hdr_unset",
                            "res_hdr_set", "res_hdr_unset", "vars", "res_body", "req_body",
-                           "req_uri", "req_args")]
+                           "req_uri", "req_args")] + [("cache_ttl", C.c_uint64)]
 
 
 @pytest.fixture(scope="module")
@@ -47,7 +47,7 @@ def lib(tmp_path_factory):
                    env={k: v for k, v in os.environ.items() if k != "LD_PRELOAD"})
     L = C.CDLL(str(so))
     L.xngin_ja4.restype = C.c_size_t
-    L.xngin_ja4.argtypes = [C.c_char_p, C.c_size_t, C.c_char, C.c_char_p]
+    L.xngin_ja4.argtypes = [C.c_char_p, C.c_size_t, C.c_char, C.c_char_p, C.c_char_p]
     return L
 
 
@@ -152,10 +152,10 @@ def ch(ciphers, exts, legacy=0x0303):
 
 
 def ja4(lib, raw, t="t"):
-    out = C.create_string_buffer(37)
+    out, one = C.create_string_buffer(37), C.create_string_buffer(37)
     buf = (C.c_char * len(raw)).from_buffer_copy(raw)
-    n = lib.xngin_ja4(C.cast(buf, C.c_char_p), len(raw), t.encode(), out)
-    return out.value.decode() if n else None
+    n = lib.xngin_ja4(C.cast(buf, C.c_char_p), len(raw), t.encode(), out, one)
+    return (out.value.decode(), one.value.decode()) if n else None
 
 
 def test_ja4_against_the_oracle(lib):
@@ -166,7 +166,7 @@ def test_ja4_against_the_oracle(lib):
     for i in range(4000):
         ciphers = [rnd.choice(grease + [rnd.randrange(65536)]) for _ in range(rnd.choice((0, 1, 17, 120)))]
         exts = []
-        for t in rnd.sample([0, 5, 10, 13, 16, 23, 43, 51, 0xfe0d, 0x4469] + grease, rnd.randint(0, 10)):
+        for t in rnd.sample([0, 5, 10, 13, 16, 21, 23, 41, 43, 51, 0xfe0d, 0x4469] + grease, rnd.randint(0, 12)):
             d = bytes(rnd.randrange(256) for _ in range(rnd.randrange(6)))
             if t == 16:
                 d = rnd.choice(alpns)
@@ -179,7 +179,7 @@ def test_ja4_against_the_oracle(lib):
             exts.append((t, d))
         raw = ch(ciphers, exts, rnd.choice((0x0303, 0x0301, 0x0300, 0x1234)))
         t = rnd.choice("tq")
-        assert ja4(lib, raw, t) == oracle.compute_ja4(raw, t)[0], (i, raw.hex())
+        assert ja4(lib, raw, t) == (oracle.compute_ja4(raw, t)[0], oracle.compute_ja4one(raw, t)[0]), (i, raw.hex())
 
 
 def test_ja4_of_broken_hellos(lib):

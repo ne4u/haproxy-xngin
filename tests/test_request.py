@@ -97,12 +97,6 @@ def test_body_is_declared_uninspected(stack):
     assert kv["body-truncated"] is True and kv["body-len"] == 50000
 
 
-def test_unsupported_edit_never_passes(stack):
-    s = stack(rules={"default": {"action": "allow", "res_body": "x"}}, flt="fail open")
-    assert s.get("/echo").status == 503
-    assert s.up.hits == 0 and "is not supported" in s.logs()
-
-
 @pytest.mark.parametrize("mode,status", [("open", 200), ("close", 503)])
 def test_fail_policy(stack, mode, status):
     s = stack(rules={"rules": [
@@ -118,7 +112,7 @@ def test_fail_policy(stack, mode, status):
     for what in ("abort", "garbage", "kvl"):
         assert s.get(f"/bytes/1?{what}").status == status, what
     assert s.get("/bytes/1").status == 200          # reconnected after the garbage
-    assert s.stats(lambda st: st["conns"] >= 2)["aborts"] == 1     # the timed out one
+    assert s.stats(lambda st: st["conns"] >= 2)["aborts"] == 2     # the timed out one, and its retry
 
 
 @pytest.mark.parametrize("mode,status", [("open", 200), ("close", 503)])

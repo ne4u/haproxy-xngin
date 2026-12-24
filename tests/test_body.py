@@ -153,7 +153,7 @@ def test_agent_trouble(stack, mode, status):
     c = s.client()
     opened(c, "/echo", len(data))
     c.sock.sendall(data[:700000])
-    s.stats(lambda st: st["notifies"] == 4)
+    s.stats(lambda st: (st["last_request"] or {}).get("uri") == "/echo")
     s.stop_agent()
     try:
         c.sock.sendall(data[700000:])

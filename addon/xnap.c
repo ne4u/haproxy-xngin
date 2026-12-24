@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "xnap.h"
 
@@ -8,6 +9,27 @@ int xstr_eq(struct xstr a, const char *b)
 	size_t n = strlen(b);
 
 	return a.p && a.n == n && memcmp(a.p, b, n) == 0;
+}
+
+/* <list> is lower case; <name> need not be */
+int xstr_in_list(struct xstr list, struct xstr name)
+{
+	const char *p = list.p, *end = list.p + list.n, *e;
+
+	while (p && p < end) {
+		e = memchr(p, ',', end - p);
+		if (!e)
+			e = end;
+		if ((size_t)(e - p) == name.n && name.n && !strncasecmp(p, name.p, name.n))
+			return 1;
+		p = e + 1;
+	}
+	return 0;
+}
+
+int xnap_hdr_pass(const struct xnap_filter *f, struct xstr name)
+{
+	return (!f->include.p || xstr_in_list(f->include, name)) && !xstr_in_list(f->exclude, name);
 }
 
 /************************** encoding **************************/
@@ -375,6 +397,9 @@ int xnap_verdict_get(struct xstr payload, struct xnap_verdict *v)
 		         (val.type == XNAP_T_TRUE || val.type == XNAP_T_FALSE ||
 		          val.type == XNAP_T_UINT32 || val.type == XNAP_T_UINT64))
 			v->body_stream = val.u != 0;
+		else if (xstr_eq(name, "cache-ttl") &&
+		         (val.type == XNAP_T_UINT32 || val.type == XNAP_T_UINT64))
+			v->cache_ttl = val.u;
 	}
 	if (v->action == XNAP_ACT_REDIRECT && !v->location.p)
 		v->action = XNAP_ACT_NONE;

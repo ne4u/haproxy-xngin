@@ -123,12 +123,13 @@ static const char *ver_str(unsigned int v)
 }
 
 size_t xngin_ja4(const uint8_t *ch, size_t n, char transport,
-                 char out[XNGIN_JA4_LEN + 1])
+                 char out[XNGIN_JA4_LEN + 1], char *one)
 {
 	uint16_t ciphers[MAX_IDS], exts[MAX_IDS], sigs[MAX_IDS];
-	size_t nc = 0, ne = 0, ns = 0, total = 0, len;
+	size_t nc = 0, ne = 0, ns = 0, no = 0, total = 0, len, i;
 	unsigned int ver, best = 0;
-	char b_hash[13] = "000000000000", c_hash[13] = "000000000000", alpn[2] = { '0', '0' };
+	char b_hash[13] = "000000000000", c_hash[13] = "000000000000",
+	     o_hash[13] = "000000000000", alpn[2] = { '0', '0' };
 	struct rd r = { ch, ch + n, 0 }, s, l;
 	int sni = 0, ret;
 	char *txt;
@@ -212,10 +213,22 @@ size_t xngin_ja4(const uint8_t *ch, size_t n, char transport,
 		}
 		ret = hash12(txt, len, c_hash);
 	}
+	if (ret && one) {
+		for (i = 0; i < ne; i++)
+			if (exts[i] != 0x0029 && exts[i] != 0x0015)     /* pre_shared_key, padding */
+				exts[no++] = exts[i];
+		ret = !no || hash12(txt, put_ids(txt, exts, no), o_hash);
+	}
 	free(txt);
 	if (!ret)
 		return 0;
 
+	if (one)
+		snprintf(one, XNGIN_JA4_LEN + 1, "%c%s%c%02u%02u%c%c_%s_%s",
+		         transport, ver_str(ver), sni ? 'd' : 'i',
+		         (unsigned int)(nc > 99 ? 99 : nc),
+		         (unsigned int)(no > 99 ? 99 : no),
+		         alpn[0], alpn[1], b_hash, o_hash);
 	len = snprintf(out, XNGIN_JA4_LEN + 1, "%c%s%c%02u%02u%c%c_%s_%s",
 	               transport, ver_str(ver), sni ? 'd' : 'i',
 	               (unsigned int)(nc > 99 ? 99 : nc),

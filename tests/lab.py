@@ -75,7 +75,7 @@ class Upstream:
     /echo          the request as JSON
     /later...      reads the body only once self.gate is set
     /early/S       that status without reading the body, then closes
-    and self.pages: {path: (header lines, body)}, which honours Range"""
+    and self.pages: {path: (header lines, body[, content type])}, which honours Range"""
 
     def __init__(self):
         self.sock = socket.create_server(("127.0.0.1", 0), backlog=512)
@@ -174,14 +174,17 @@ class Upstream:
                 yield b"%x\r\n" % len(p) + p + b"\r\n"
 
         if path in self.pages:
-            extra, data = self.pages[path]
+            extra, data, *ctype = self.pages[path]
             status, m = "200 OK", re.fullmatch(r"bytes=(\d+)-(\d*)", d.get("range", ""))
             if m:
                 a, z = int(m[1]), min(int(m[2] or len(data)), len(data) - 1)
                 extra = [*extra, f"Content-Range: bytes {a}-{z}/{len(data)}"]
                 status, data = "206 Partial Content", data[a:z + 1]
-            self.out(c, start(f"Content-Length: {len(data)}", *extra, status=status)
-                     + (b"" if head else data))
+            head_ = start(f"Content-Length: {len(data)}", *extra, status=status)
+            if ctype:                   # None: without one
+                line = f"Content-Type: {ctype[0]}\r\n".encode() if ctype[0] else b""
+                head_ = head_.replace(b"Content-Type: text/plain\r\n", line)
+            self.out(c, head_ + (b"" if head else data))
         elif kind == "hints":
             self.out(c, b"HTTP/1.1 103 Early Hints\r\nLink: </secret.css>; rel=preload\r\n\r\n")
             time.sleep(0.1)
@@ -373,12 +376,47 @@ class Client:
 
 # ---------------------------------------------------------------- the stack
 
+class Stub:
+    """one more stub agent, on {tmp}/<name>.sock"""
+
+    def __init__(self, tmp, name, rules):
+        self.sock = f"{tmp}/{name}.sock"
+        self.file = Path(tmp) / f"{name}.stats.json"
+        cfg = Path(tmp) / f"{name}.rules.json"
+        cfg.write_text(json.dumps(rules))
+        self.proc = subprocess.Popen(
+            [sys.executable, HARNESS + "/stub_agent.py", "--listen", "unix:" + self.sock, "--rules", str(cfg),
+             "--stats", str(self.file)], stdout=open(Path(tmp) / f"{name}.log", "ab"), stderr=subprocess.STDOUT,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        wait_for(lambda: os.path.exists(self.sock), 10, "the agent to listen")
+
+    def stats(self, cond=lambda s: True, what="agent stats"):
+        return read_stats(self.file, cond, what)
+
+    def stop(self):
+        self.proc.kill()
+        self.proc.wait()
+
+
+def read_stats(path, cond, what):
+    def look():
+        try:
+            s = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None
+        return s if cond(s) else None
+    return wait_for(look, 8, what)
+
+
 class Stack:
     STOP = signal.SIGUSR1
+    stubs = {}
 
     def __init__(self, tmp, rules=None, flt="", agent=True, tls=None, nbthread=2,
                  front="", back="", glob="", servers=None, extra="", agent_be="", quic=False,
-                 agent_cmd=None):
+                 agent_cmd=None, first="agents", agents=None):
+        """first: the first "agent"; agents: {backend: rules} of more of them,
+        each with a stub of its own. {tmp} in servers is filled in."""
         self.tmp = Path(tmp)
         self.sock = str(self.tmp / "a.sock")
         self.stats_file = self.tmp / "stats.json"
@@ -392,6 +430,10 @@ class Stack:
         self.agent_cmd = agent_cmd
         if agent:
             self.start_agent()
+        self.stubs = {n: Stub(self.tmp, n, r) for n, r in (agents or {}).items()}
+        extra += "".join(f"backend {n}\n    mode tcp\n    timeout server 5s\n    server {n}1 unix@{a.sock}\n"
+                         for n, a in self.stubs.items())
+        servers = servers and servers.replace("{tmp}", str(self.tmp))
         bind = f"bind 127.0.0.1:{self.port}\n"
         if tls:
             bind += f"    bind 127.0.0.1:{self.tls_port} ssl {tls}\n"
@@ -414,7 +456,7 @@ defaults
 frontend fe
     {bind}
     option httplog
-    filter xngin agent agents {flt}
+    filter xngin agent {first} {flt}
     {front}
     default_backend up
 backend up
@@ -468,13 +510,12 @@ backend agents
         return self.log.read_text(errors="replace")
 
     def stats(self, cond=lambda s: True, what="agent stats"):
-        def look():
-            try:
-                s = json.loads(self.stats_file.read_text())
-            except (OSError, ValueError):
-                return None
-            return s if cond(s) else None
-        return wait_for(look, 8, what)
+        return read_stats(self.stats_file, cond, what)
+
+    def metric(self, name, be="agents"):
+        """a counter of "show stat" """
+        rows = [r.split(",") for r in self.cli("show stat").splitlines() if r]
+        return next(int(r[rows[0].index("xngin_" + name)]) for r in rows if r[:2] == [be, "BACKEND"])
 
     def client(self, **kw):
         return Client(self.port, **kw)
@@ -519,6 +560,8 @@ backend agents
             if self.agent:
                 self.agent.kill()
                 self.agent.wait()
+            for a in self.stubs.values():
+                a.stop()
             self.up.close()
             self.logf.close()
         log = self.logs()

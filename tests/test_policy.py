@@ -96,7 +96,7 @@ def policy(request, tmp_path_factory, certs, monkeypatch):
                 agent_be="timeout server 30s",
                 front="\n    ".join(f"http-after-response set-header X-V-{n.replace('_', '-')} "
                                     f"%[var(txn.xngin.{n})] if {{ var(txn.xngin.{n}) -m found }}" for n in SHOWN),
-                flt=f"timeout {timeout} fail close tls-inspect tcp-inspect ja4h-inspect h2-inspect "
+                flt=f"timeout {timeout} fail close tls-inspect tcp-inspect ja4h-inspect ja4h-h3-host h2-inspect "
                     f"request-body hold request-body-max 1m response {response} response-body-max 1m "
                     + " ".join(f'var {n} "{v}"' for n, _, v in VARS))
         s.name = request.param

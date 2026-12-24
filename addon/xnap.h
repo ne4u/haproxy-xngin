@@ -33,6 +33,7 @@ enum {
 
 #define XNAP_CAP_BODY       0x01
 #define XNAP_CAP_ASYNC      0x02
+#define XNAP_CAP_VCACHE     0x04
 #define XNAP_CAP_RESP       0x08
 #define XNAP_CAP_PUSH       0x10
 
@@ -75,6 +76,7 @@ struct xnap_verdict {
 	struct xstr body, content_type, location, reason;
 	struct xstr hdr_set, hdr_unset, res_hdr_set, res_hdr_unset, vars;
 	struct xstr res_body, req_body, req_uri, req_args;
+	uint64_t cache_ttl;     /* s; 0: not to be kept */
 };
 
 static inline struct xstr xstr2(const void *p, size_t n)
@@ -83,7 +85,16 @@ static inline struct xstr xstr2(const void *p, size_t n)
 	return s;
 }
 
+/* which headers the agent may see: comma separated lower case names; a NULL
+ * <p> is no list
+ */
+struct xnap_filter {
+	struct xstr include, exclude;
+};
+
 int xstr_eq(struct xstr a, const char *b);
+int xstr_in_list(struct xstr list, struct xstr name);
+int xnap_hdr_pass(const struct xnap_filter *f, struct xstr name);
 
 int xbuf_room(struct xbuf *b, size_t n);
 void xbuf_put(struct xbuf *b, const void *p, size_t n);
@@ -107,10 +118,12 @@ int xnap_str_next(struct xstr *in, struct xstr *s);
 int xnap_verdict_get(struct xstr payload, struct xnap_verdict *v);
 
 /* writes the JA4 of a raw ClientHello handshake message (4-byte header
- * included) to <out>; returns its length, or 0 when it does not parse
+ * included) to <out>; returns its length, or 0 when it does not parse. <one>,
+ * unless NULL, gets the JA4one: without the extensions that come and go with a
+ * resumption, and without the signature algorithms.
  */
 #define XNGIN_JA4_LEN 36
 size_t xngin_ja4(const uint8_t *ch, size_t n, char transport,
-                 char out[XNGIN_JA4_LEN + 1]);
+                 char out[XNGIN_JA4_LEN + 1], char *one);
 
 #endif

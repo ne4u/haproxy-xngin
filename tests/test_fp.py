@@ -69,11 +69,22 @@ def kvl(headers):
     return out
 
 
-def c_ja4h(L, method, vsn, headers):
+class Filter(C.Structure):
+    _fields_ = [("include", Str), ("exclude", Str)]
+
+
+def c_ja4h(L, method, vsn, headers, h3_host=0, raw=None, exclude=None):
     k1, m = exact(method.encode())
     k2, h = exact(kvl(headers))
     out = C.create_string_buffer(52)
-    assert L.xngin_ja4h(m, vsn // 1000, vsn % 1000, h, out) == 1
+    f, buf = Filter(), Buf()
+    if exclude:
+        k3, f.exclude = exact(exclude.encode())
+    assert L.xngin_ja4h(m, vsn // 1000, vsn % 1000, h, h3_host, out, C.byref(buf) if raw else None, C.byref(f)) == 1
+    if raw:
+        txt = C.string_at(buf.p, buf.n).decode("latin-1") if buf.n else None
+        L.xbuf_free(C.byref(buf))
+        return txt
     return out.value.decode()
 
 
@@ -92,14 +103,63 @@ def test_ja4h_samples(lib):
     for method in [*ja4h.METHOD_CODES, "BREW", "get"]:
         for _ in range(12):
             h = [rnd.choice(pool) for _ in range(rnd.randrange(8))]
-            assert c_ja4h(lib, method, 1001, h) == ja4h.compute_ja4h(method, 1001, h)[0], (method, h)
+            want = ja4h.compute_ja4h(method, 1001, h)
+            assert c_ja4h(lib, method, 1001, h) == want[0], (method, h)
+            assert c_ja4h(lib, method, 1001, h, raw=True) == want[1], (method, h)
     many = [(f"h{i}", "v") for i in range(120)]
     assert c_ja4h(lib, "GET", 1000, many) == ja4h.compute_ja4h("GET", 1000, many)[0]
-    # HTTP/2 and 3: made of :authority, in HAProxy the first, in Angie the last
+    # made of :authority, in HAProxy the first; the last in nginx for HTTP/2 and
+    # in Angie for both, not there in nginx for HTTP/3
     for h in ([], [("accept", "*/*"), ("x-b", "1")]):
-        for vsn in (2000, 3000):
-            want = ja4h.compute_ja4h("GET", vsn, [*h, ("host", "a")])[0]
-            assert c_ja4h(lib, "GET", vsn, [("host", "a"), *h]) == want
+        for vsn, h3_host, counted in ((2000, 0, 1), (2000, 1, 1), (3000, 0, 0), (3000, 1, 1)):
+            want = ja4h.compute_ja4h("GET", vsn, [*h, ("host", "a")] if counted else h)
+            assert c_ja4h(lib, "GET", vsn, [("host", "a"), *h], h3_host) == want[0]
+            assert c_ja4h(lib, "GET", vsn, [("host", "a"), *h], h3_host, raw=True) == want[1]
+    # names the agent must not see are left out, cookies with all of it
+    h = [("accept", "*/*"), ("x-secret", "1"), ("cookie", "b=1; a=2")]
+    assert c_ja4h(lib, "GET", 1001, h, raw=True, exclude="x-secret").split("_")[1:] == ["accept", "a,b", "a=2,b=1"]
+    assert c_ja4h(lib, "GET", 1001, h, raw=True, exclude="cookie") is None
+
+
+def quic_hello(tp):
+    ext = struct.pack(">HH", 0, 3) + b"abc" + struct.pack(">HH", 0x39, len(tp)) + tp
+    body = b"\3\3" + b"\0" * 32 + b"\0" + b"\0\2\x13\1" + b"\1\0" + struct.pack(">H", len(ext)) + ext
+    return b"\1" + len(body).to_bytes(3, "big") + body
+
+
+def quic_varint(v):
+    for bits, size, tag in ((6, 1, 0), (14, 2, 1), (30, 4, 2), (62, 8, 3)):
+        if v < 1 << bits:
+            return (v | tag << (8 * size - 2)).to_bytes(size, "big")
+
+
+def c_quic_tp(L, raw):
+    keep, s = exact(raw)
+    tp, ids, gir = Str(), C.create_string_buffer(513), C.c_int()
+    if not L.xngin_quic_tp(s, C.byref(tp), ids, C.byref(gir)):
+        return None
+    return C.string_at(tp.p, tp.n), ids.value.decode(), bool(gir.value)
+
+
+def test_quic_transport_parameters(lib):
+    def tp(*ids):
+        return b"".join(quic_varint(i) + b"\2ab" for i in ids)
+    for ids, want, gir in (((1, 3, 0x3127, 57), "1,3,12583,57", True), ((27, 58, 0, 26), "GREASE,GREASE,0,26", False),
+                           ((27 + 31 * 10**15,), "GREASE", False), ((), "", False)):
+        assert c_quic_tp(lib, quic_hello(tp(*ids))) == (tp(*ids), want, gir)
+    many = [100000 + 31 * i for i in range(100)]
+    got = c_quic_tp(lib, quic_hello(tp(*many, 0x3127)))
+    assert got[2] and len(got[1]) <= 512 and got[1].split(",") == [str(i) for i in many][:len(got[1].split(","))]
+    raw = quic_hello(tp(1, 3))
+    assert c_quic_tp(lib, raw.replace(b"\0\x39", b"\0\x38")) is None
+    rnd = random.Random(3)
+    for i in range(len(raw)):
+        c_quic_tp(lib, raw[:i])
+    for _ in range(20000):
+        b = bytearray(raw)
+        for _ in range(3):
+            b[rnd.randrange(len(b))] = rnd.randrange(256)
+        c_quic_tp(lib, bytes(b))
 
 
 def test_ja4t_samples(lib):
@@ -190,7 +250,9 @@ def test_mutated_records(lib):
         k[rnd.randrange(len(k))] = rnd.randrange(256)
         keep, s = exact(bytes(k))
         keep2, m = exact(b"GET")
-        lib.xngin_ja4h(m, 1, 1, s, C.create_string_buffer(52))
+        raw, f = Buf(), Filter()
+        lib.xngin_ja4h(m, 1, 1, s, 0, C.create_string_buffer(52), C.byref(raw), C.byref(f))
+        lib.xbuf_free(C.byref(raw))
         pkt = bytearray(ja4t.mk_syn(options=b"\x02\x04\x05\xb4\x01\x03\x03\x07"))
         pkt[rnd.randrange(len(pkt))] = rnd.randrange(256)
         c_ja4t(lib, bytes(pkt))
