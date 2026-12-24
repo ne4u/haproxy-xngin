@@ -41,9 +41,11 @@ HTTP/3 code decodes a client's first frames and keeps nothing that tells client
 implementations apart, and no addon can see them.
 
 The patch keeps these frames as sent, up to the first request, in a record of
-at most 6 KiB per connection, and adds a call to read it. It interprets
-nothing: the addon makes the fingerprints. Without `h2-inspect` in the
-configuration, nothing is recorded or allocated.
+at most 2 KiB per connection, and adds calls to read and to free it. It
+interprets nothing: the addon makes the fingerprints, and frees the record then.
+No header of a request is recorded: of an HTTP/3 request only what goes into the
+fingerprint is kept. Without `h2-inspect` in the configuration, nothing is
+recorded or allocated.
 
 The addon also builds without the patch (`scripts/build.sh stock` does). Then
 `h2-inspect` is a configuration error, and everything else works. JA4, JA4T,
@@ -247,6 +249,11 @@ HAProxy's Prometheus exporter has not been tried with them.
   own `fc_saved_syn` is empty then. Behind another proxy it describes that one.
 - The first request of an HTTP/3 connection can come before the client's
   SETTINGS and has no `h3-fp` then, as in nginx-xngin.
+- When packets of an HTTP/3 client arrive late, are lost or change places before
+  its first request is read, its control frames and streams may be incomplete or
+  in another order. The second and the third part of `h3-fp` are `u` then:
+  `1:0;7:0|u|u|...`. nginx-xngin sends the lists as they arrived, so that one
+  client has many fingerprints there. Rules on `h3-fp` should not need these two.
 - Under `response hold`, as in nginx-xngin: the client's `Range` is not
   forwarded unless `response-range` says so (it could fetch in pieces what it is
   denied), SSE and gRPC responses pass uninspected, and interim responses (103)

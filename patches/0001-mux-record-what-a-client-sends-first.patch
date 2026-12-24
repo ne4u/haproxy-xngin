@@ -7,9 +7,15 @@ headers. Nothing outside the muxes sees them, so an addon cannot compute an
 HTTP/2 or HTTP/3 fingerprint.
 
 This keeps those facts, as sent, in a small per-connection record that ends
-with the first request, and adds MUX_CTL_GET_FP to read it. The muxes neither
-interpret nor format them. With mux_fp_on unset, the default, nothing is
-recorded or allocated.
+with the first request, and adds MUX_CTL_GET_FP to read it and MUX_CTL_DROP_FP
+to free it. The muxes neither interpret nor format them. Of an HTTP/3 request,
+whose HEADERS frame may contain credentials, only what a function of the addon
+makes of it is kept. With mux_fp_on unset, the default, nothing is recorded or
+allocated.
+
+HTTP/3 streams arrive in the order in which the client opened them only as long
+as no packet is late or lost. The new flag QUIC_FL_CONN_RX_GAP tells, and the
+record says so.
 
 Against HAProxy 3.5.2. An addon can tell that it is applied by the new header,
 haproxy/mux_fp.h.
@@ -17,34 +23,33 @@ haproxy/mux_fp.h.
 diff -ruN a/include/haproxy/connection-t.h b/include/haproxy/connection-t.h
 --- a/include/haproxy/connection-t.h
 +++ b/include/haproxy/connection-t.h
-@@ -393,6 +393,7 @@
+@@ -393,6 +393,8 @@
  	MUX_CTL_GET_NBSTRM, /* Return the current number of streams on the connection */
  	MUX_CTL_GET_MAXSTRM, /* Return the max number of streams supported by the connection */
  	MUX_CTL_TEVTS, /* Return the termination events log of the mux connection */
 +	MUX_CTL_GET_FP, /* Sets a const struct mux_fp ** to the client's first frames, returns 0 without any (see mux_fp.h) */
++	MUX_CTL_DROP_FP, /* Frees the client's first frames, which MUX_CTL_GET_FP does not return any more */
  };
  
  /* sctl command used by mux->sctl() */
 diff -ruN a/include/haproxy/mux_fp.h b/include/haproxy/mux_fp.h
 --- a/include/haproxy/mux_fp.h
 +++ b/include/haproxy/mux_fp.h
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,112 @@
 +/*
 + * include/haproxy/mux_fp.h
 + * What a client says first on an HTTP/2 or HTTP/3 connection, kept as sent.
 + *
 + * The order and the values of a client's SETTINGS, of its first frames and of
 + * its pseudo-headers tell client implementations apart. The muxes only record
-+ * these facts, up to the first request; MUX_CTL_GET_FP hands them out.
++ * these facts, up to the first request; MUX_CTL_GET_FP hands them out, and
++ * MUX_CTL_DROP_FP frees them. No header of a request is kept.
 + *
 + * Nothing is recorded or allocated unless mux_fp_on is set, which has to be
 + * done while the configuration is being checked.
 + */
 +#ifndef _HAPROXY_MUX_FP_H
 +#define _HAPROXY_MUX_FP_H
-+
-+#include <stdlib.h>
-+#include <string.h>
 +
 +#include <haproxy/api.h>
 +#include <haproxy/buf.h>
@@ -57,12 +62,14 @@ diff -ruN a/include/haproxy/mux_fp.h b/include/haproxy/mux_fp.h
 +	MUX_FP_H3_SETTINGS,     /* payload of the SETTINGS frame */
 +	MUX_FP_H3_CTRL,         /* type (64 bits) of another control stream frame */
 +	MUX_FP_H3_UNI,          /* type (64 bits) of a unidirectional stream */
-+	MUX_FP_H3_HEADERS,      /* payload of the first HEADERS frame */
++	MUX_FP_H3_HEADERS,      /* what mux_fp_h3_shape() made of the first HEADERS frame */
 +};
 +
 +#define MUX_FP_CUT       0x80   /* added to the item: its data was cut short */
-+#define MUX_FP_ITEM_MAX  2048   /* most data kept of one item */
-+#define MUX_FP_MAX       6144   /* most data kept of a connection */
++#define MUX_FP_ITEM_MAX  1024   /* most data kept of one item */
++#define MUX_FP_SHAPE_MAX 288    /* most that mux_fp_h3_shape() may return */
++#define MUX_FP_SMALL     240    /* data kept without the larger allocation */
++#define MUX_FP_MAX       2048   /* most data kept of a connection */
 +
 +/* Numbers are in network byte order. <data> is a list of: item (8 bits),
 + * length (16 bits), data.
@@ -71,10 +78,29 @@ diff -ruN a/include/haproxy/mux_fp.h b/include/haproxy/mux_fp.h
 +	uint32_t seen;          /* 1 << item for each item present */
 +	uint16_t len, size;     /* used and allocated part of <data> */
 +	uint8_t done;           /* complete, nothing is added any more */
++	uint8_t gaps;           /* QUIC packets were late or lost before it was: MUX_FP_H3_CTRL and
++	                         * MUX_FP_H3_UNI may lack some, or be in another order than sent */
 +	uint8_t data[VAR_ARRAY];
 +};
 +
 +extern int mux_fp_on;
++
++/* Reduces the payload of a client's first HEADERS frame to at most <size> bytes
++ * at <out> and returns their number. Has to be set along with mux_fp_on: this is
++ * all that is kept of the frame, which may contain credentials.
++ */
++extern size_t (*mux_fp_h3_shape)(const char *payload, size_t len, char *out, size_t size);
++
++/* stands for a record that was dropped, so that no other one is begun */
++extern const struct mux_fp mux_fp_gone;
++
++void _mux_fp_add(struct mux_fp **pfp, enum mux_fp_item item, const struct buffer *b, size_t ofs, size_t len);
++void mux_fp_free(struct mux_fp **pfp);
++
++static inline int mux_fp_open(const struct mux_fp *fp)
++{
++	return mux_fp_on && !(fp && fp->done);
++}
 +
 +/* Adds <len> bytes found at <ofs> in <b>. Out of memory or of room, the item
 + * is dropped; whoever reads the record sees that it is missing.
@@ -82,38 +108,8 @@ diff -ruN a/include/haproxy/mux_fp.h b/include/haproxy/mux_fp.h
 +static inline void mux_fp_add_buf(struct mux_fp **pfp, enum mux_fp_item item,
 +                                  const struct buffer *b, size_t ofs, size_t len)
 +{
-+	const uint32_t repeated = 1U << MUX_FP_H2_PRIORITY | 1U << MUX_FP_H3_CTRL | 1U << MUX_FP_H3_UNI;
-+	const uint32_t h3_all = 1U << MUX_FP_H3_SETTINGS | 1U << MUX_FP_H3_HEADERS;
-+	struct mux_fp *fp = *pfp;
-+	size_t n = MIN(len, MUX_FP_ITEM_MAX);
-+	size_t need = (fp ? fp->len : 0) + 3 + n;
-+	/* the request must still find room behind any number of small frames */
-+	size_t max = item == MUX_FP_H2_PSEUDO || item == MUX_FP_H3_HEADERS ?
-+	             MUX_FP_MAX : MUX_FP_MAX - MUX_FP_ITEM_MAX - 3;
-+
-+	if (!mux_fp_on || need > max)
-+		return;
-+	if (fp && (fp->done || (fp->seen & ~repeated & (1U << item))))
-+		return;
-+	if (!fp || need > fp->size) {
-+		size_t size = (need + 255) & ~(size_t)255;
-+
-+		fp = realloc(fp, sizeof(*fp) + size);
-+		if (!fp)
-+			return;
-+		if (!*pfp)
-+			memset(fp, 0, sizeof(*fp));
-+		fp->size = size;
-+		*pfp = fp;
-+	}
-+	fp->data[fp->len++] = item | (n < len ? MUX_FP_CUT : 0);
-+	fp->data[fp->len++] = n >> 8;
-+	fp->data[fp->len++] = n;
-+	if (n)
-+		b_getblk(b, (char *)fp->data + fp->len, n, ofs);
-+	fp->len += n;
-+	fp->seen |= 1U << item;
-+	fp->done = (fp->seen & (1U << MUX_FP_H2_PSEUDO)) || (fp->seen & h3_all) == h3_all;
++	if (mux_fp_open(*pfp))
++		_mux_fp_add(pfp, item, b, ofs, len);
 +}
 +
 +static inline void mux_fp_add(struct mux_fp **pfp, enum mux_fp_item item,
@@ -132,6 +128,23 @@ diff -ruN a/include/haproxy/mux_fp.h b/include/haproxy/mux_fp.h
 +	for (i = 0; i < 8; i++)
 +		be[i] = v >> (56 - 8 * i);
 +	mux_fp_add(pfp, item, be, sizeof(be));
++}
++
++/* MUX_CTL_GET_FP */
++static inline int mux_fp_get(const struct mux_fp *fp, void *output)
++{
++	if (!fp || fp == &mux_fp_gone)
++		return 0;
++	*(const struct mux_fp **)output = fp;
++	return 1;
++}
++
++/* MUX_CTL_DROP_FP */
++static inline int mux_fp_drop(struct mux_fp **pfp)
++{
++	mux_fp_free(pfp);
++	*pfp = (struct mux_fp *)&mux_fp_gone;   /* only read, as it is done */
++	return 0;
 +}
 +
 +#endif /* _HAPROXY_MUX_FP_H */
@@ -154,6 +167,33 @@ diff -ruN a/include/haproxy/mux_quic-t.h b/include/haproxy/mux_quic-t.h
  
  	uint32_t term_evts_log;  /* termination events log */
  
+diff -ruN a/include/haproxy/quic_conn-t.h b/include/haproxy/quic_conn-t.h
+--- a/include/haproxy/quic_conn-t.h
++++ b/include/haproxy/quic_conn-t.h
+@@ -466,6 +466,7 @@
+ #define QUIC_FL_CONN_NO_TOKEN_RCVD               (1U << 18) /* Client dit not send any token */
+ #define QUIC_FL_CONN_SCID_RECEIVED               (1U << 19) /* (client only: first Initial accepted. */
+ #define QUIC_FL_CONN_XPRT_CLOSED                 (1U << 20) /* close callback of xprt layer already called */
++#define QUIC_FL_CONN_RX_GAP                      (1U << 21) /* application packets did not come one after the other: some were late or lost */
+ /* gap here */
+ #define QUIC_FL_CONN_TO_KILL                     (1U << 24) /* Unusable connection, to be killed */
+ #define QUIC_FL_CONN_TX_TP_RECEIVED              (1U << 25) /* Peer transport parameters have been received (used for the transmitting part) */
+@@ -507,13 +508,14 @@
+ 	_(QUIC_FL_CONN_NO_TOKEN_RCVD,
+ 	_(QUIC_FL_CONN_SCID_RECEIVED,
+ 	_(QUIC_FL_CONN_XPRT_CLOSED,
++	_(QUIC_FL_CONN_RX_GAP,
+ 	_(QUIC_FL_CONN_TO_KILL,
+ 	_(QUIC_FL_CONN_TX_TP_RECEIVED,
+ 	_(QUIC_FL_CONN_FINALIZED,
+ 	_(QUIC_FL_CONN_EXP_TIMER,
+ 	_(QUIC_FL_CONN_CLOSING,
+ 	_(QUIC_FL_CONN_DRAINING,
+-	_(QUIC_FL_CONN_IMMEDIATE_CLOSE))))))))))))))))))))))))))));
++	_(QUIC_FL_CONN_IMMEDIATE_CLOSE)))))))))))))))))))))))))))));
+ 	/* epilogue */
+ 	_(~0U);
+ 	return buf;
 diff -ruN a/src/connection.c b/src/connection.c
 --- a/src/connection.c
 +++ b/src/connection.c
@@ -165,16 +205,65 @@ diff -ruN a/src/connection.c b/src/connection.c
  #include <haproxy/namespace.h>
  #include <haproxy/net_helper.h>
  #include <haproxy/proto_rhttp.h>
-@@ -52,6 +53,9 @@
- };
+@@ -53,6 +54,58 @@
  
  struct mux_stopping_data mux_stopping_data[MAX_THREADS];
-+
+ 
 +/* set at configuration time to have the muxes fill their struct mux_fp */
 +int mux_fp_on = 0;
- 
++size_t (*mux_fp_h3_shape)(const char *payload, size_t len, char *out, size_t size) = NULL;
++const struct mux_fp mux_fp_gone = { .done = 1 };
++
++DECLARE_STATIC_POOL(pool_head_mux_fp_small, "mux_fp_small", sizeof(struct mux_fp) + MUX_FP_SMALL);
++DECLARE_STATIC_POOL(pool_head_mux_fp,       "mux_fp",       sizeof(struct mux_fp) + MUX_FP_MAX);
++
++void mux_fp_free(struct mux_fp **pfp)
++{
++	struct mux_fp *fp = *pfp;
++
++	if (fp && fp != &mux_fp_gone)
++		pool_free(fp->size == MUX_FP_SMALL ? pool_head_mux_fp_small : pool_head_mux_fp, fp);
++	*pfp = NULL;
++}
++
++/* Use mux_fp_add_buf(), which makes sure that the record is still open. */
++void _mux_fp_add(struct mux_fp **pfp, enum mux_fp_item item, const struct buffer *b, size_t ofs, size_t len)
++{
++	const uint32_t repeated = 1U << MUX_FP_H2_PRIORITY | 1U << MUX_FP_H3_CTRL | 1U << MUX_FP_H3_UNI;
++	const uint32_t h3_all = 1U << MUX_FP_H3_SETTINGS | 1U << MUX_FP_H3_HEADERS;
++	struct mux_fp *fp = *pfp, *bigger;
++	size_t n = MIN(len, MUX_FP_ITEM_MAX);
++	size_t need = (fp ? fp->len : 0) + 3 + n;
++	/* the rest must still find room behind any number of small frames */
++	size_t max = MUX_FP_MAX - (repeated & (1U << item) ? MUX_FP_ITEM_MAX + 3 + MUX_FP_SHAPE_MAX + 3 : 0);
++
++	if (need > max || (fp && (fp->seen & ~repeated & (1U << item))))
++		return;
++	if (!fp || need > fp->size) {
++		bigger = pool_alloc(need <= MUX_FP_SMALL ? pool_head_mux_fp_small : pool_head_mux_fp);
++		if (!bigger)
++			return;
++		if (fp)
++			memcpy(bigger, fp, sizeof(*fp) + fp->len);
++		else
++			memset(bigger, 0, sizeof(*bigger));
++		bigger->size = need <= MUX_FP_SMALL ? MUX_FP_SMALL : MUX_FP_MAX;
++		mux_fp_free(pfp);
++		*pfp = fp = bigger;
++	}
++	fp->data[fp->len++] = item | (n < len ? MUX_FP_CUT : 0);
++	fp->data[fp->len++] = n >> 8;
++	fp->data[fp->len++] = n;
++	if (n)
++		b_getblk(b, (char *)fp->data + fp->len, n, ofs);
++	fp->len += n;
++	fp->seen |= 1U << item;
++	fp->done = (fp->seen & (1U << MUX_FP_H2_PSEUDO)) || (fp->seen & h3_all) == h3_all;
++}
++
  /* disables sending of proxy-protocol-v2's LOCAL command */
  static int pp2_never_send_local;
+ 
 diff -ruN a/src/h3.c b/src/h3.c
 --- a/src/h3.c
 +++ b/src/h3.c
@@ -186,41 +275,81 @@ diff -ruN a/src/h3.c b/src/h3.c
  #include <haproxy/mux_quic.h>
  #include <haproxy/pool.h>
  #include <haproxy/qcm_http.h>
-@@ -211,6 +212,9 @@
+@@ -186,6 +187,32 @@
+ };
+ 
+ DECLARE_STATIC_TYPED_POOL(pool_head_h3s, "h3s", struct h3s);
++
++/* Records a frame of the client, the last one of the record maybe. Then its
++ * lists are only sure to be right if no packet had been late or lost.
++ */
++static void h3_fp_add(struct qcs *qcs, enum mux_fp_item item, const struct buffer *b, size_t len)
++{
++	struct qcc *qcc = qcs->qcc;
++
++	if (!mux_fp_open(qcc->fp) || conn_is_back(qcc->conn))
++		return;
++
++	if (item == MUX_FP_H3_HEADERS) {
++		char shape[MUX_FP_SHAPE_MAX];
++		size_t n = 0;
++
++		if (mux_fp_h3_shape)
++			n = mux_fp_h3_shape(b_head(b), len, shape, sizeof(shape));
++		mux_fp_add(&qcc->fp, item, shape, n);
++	}
++	else
++		mux_fp_add_buf(&qcc->fp, item, b, 0, len);
++
++	if (qcc->fp && qcc->fp->done && conn_is_quic(qcc->conn) &&
++	    (qcc->conn->handle.qc->flags & QUIC_FL_CONN_RX_GAP))
++		qcc->fp->gaps = 1;
++}
+ 
+ /* Initialize an uni-stream <qcs> by reading its type from <b>.
+  *
+@@ -211,6 +238,17 @@
  		goto out;
  	}
  
-+	if (!conn_is_back(qcs->qcc->conn))
++	if (!conn_is_back(qcs->qcc->conn) && mux_fp_open(qcs->qcc->fp)) {
++		const int first = !qcs->qcc->fp;
++
 +		mux_fp_add_u64(&qcs->qcc->fp, MUX_FP_H3_UNI, type);
++		/* a client begins with its first stream: when that one comes
++		 * later, the very first packet was lost, which no gap shows
++		 */
++		if (first && qcs->qcc->fp && qcs->id >> 2)
++			qcs->qcc->fp->gaps = 1;
++	}
 +
  	switch (type) {
  	case H3_UNI_S_T_CTRL:
  		if (h3c->flags & H3_CF_UNI_CTRL_SET) {
-@@ -2191,6 +2195,9 @@
+@@ -2190,6 +2228,9 @@
+ 				qcc_report_glitch(qcs->qcc, 1);
  				goto err;
  			}
- 
++
 +			if (h3s->type == H3S_T_CTRL && ftype != H3_FT_SETTINGS && !conn_is_back(qcs->qcc->conn))
 +				mux_fp_add_u64(&qcs->qcc->fp, MUX_FP_H3_CTRL, ftype);
-+
+ 
  			if (h3s->type == H3S_T_REQ && ftype == H3_FT_DATA) {
  				h3s->data_len += flen;
- 
-@@ -2296,6 +2303,8 @@
+@@ -2296,6 +2337,8 @@
  		case H3_FT_HEADERS:
  			if (h3s->st_req == H3S_ST_REQ_BEFORE) {
  				if (!conn_is_back(qcs->qcc->conn)) {
-+					mux_fp_add_buf(&qcs->qcc->fp, MUX_FP_H3_HEADERS, b, 0, flen);
++					h3_fp_add(qcs, MUX_FP_H3_HEADERS, b, flen);
 +
  					/* set the global hardening context to our current one */
  					http_hdng_chk = h3s->hdng_chk;
  					ret = h3_req_headers_to_htx(qcs, b, flen, last_stream_frame);
-@@ -2381,6 +2390,8 @@
+@@ -2381,6 +2424,7 @@
  			}
  			break;
  		case H3_FT_SETTINGS:
-+			if (!conn_is_back(qcs->qcc->conn))
-+				mux_fp_add_buf(&qcs->qcc->fp, MUX_FP_H3_SETTINGS, b, 0, flen);
++			h3_fp_add(qcs, MUX_FP_H3_SETTINGS, b, flen);
  			ret = h3_parse_settings_frm(qcs->qcc->ctx, b, flen);
  			if (ret < 0) {
  				TRACE_ERROR("error on SETTINGS parsing", H3_EV_RX_FRAME, qcs->qcc->conn, qcs);
@@ -255,36 +384,51 @@ diff -ruN a/src/mux_h2.c b/src/mux_h2.c
  	if (!(h2c->flags & H2_CF_IS_BACK) && global.tune.streams_elasticity && h2c->streams_hard_limit > 1)
  		_HA_ATOMIC_SUB(&tg_ctx->committed_extra_streams, h2c->streams_hard_limit - 1);
  
-+	free(h2c->fp);
++	mux_fp_free(&h2c->fp);
  	pool_free(pool_head_h2_rx_bufs, h2c->shared_rx_bufs);
  	pool_free(pool_head_h2c, h2c);
  
-@@ -3091,6 +3095,9 @@
+@@ -1749,6 +1753,14 @@
+ static inline __maybe_unused int h2s_id(const struct h2s *h2s)
+ {
+ 	return h2s ? h2s->id : 0;
++}
++
++/* Returns true if the peer sends the requests, or will: a connection that is
++ * about to be reversed changes its side right after the peer's SETTINGS.
++ */
++static inline int h2c_peer_is_client(const struct h2c *h2c)
++{
++	return !(h2c->flags & H2_CF_IS_BACK) == !conn_is_reverse(h2c->conn);
+ }
+ 
+ /* returns the sum of the stream's own window size and the mux's initial
+@@ -3091,6 +3103,9 @@
  		}
  	}
  
-+	if (!(h2c->flags & H2_CF_IS_BACK))
++	if (h2c_peer_is_client(h2c))
 +		mux_fp_add_buf(&h2c->fp, MUX_FP_H2_SETTINGS, &h2c->dbuf, 0, h2c->dfl);
 +
  	/* need to ACK this frame now */
  	h2c->st0 = H2_CS_FRAME_A;
  	h2c->flags &= ~H2_CF_SETTINGS_NEEDED;
-@@ -3468,6 +3475,9 @@
+@@ -3468,6 +3483,9 @@
  
  	inc = h2_get_n32(&h2c->dbuf, 0) & 0x7FFFFFFF;
  
-+	if (!h2c->dsi && !(h2c->flags & H2_CF_IS_BACK))
++	if (!h2c->dsi && h2c_peer_is_client(h2c))
 +		mux_fp_add_buf(&h2c->fp, MUX_FP_H2_WU, &h2c->dbuf, 0, 4);
 +
  	if (h2c->dsi != 0) {
  		/* stream window update */
  
-@@ -3609,6 +3619,14 @@
+@@ -3609,6 +3627,14 @@
  		TRACE_DEVEL("leaving on error", H2_EV_RX_FRAME|H2_EV_RX_PRIO, h2c->conn);
  		return 0;
  	}
 +
-+	if (mux_fp_on && !(h2c->flags & H2_CF_IS_BACK)) {
++	if (mux_fp_on && h2c_peer_is_client(h2c)) {
 +		char prio[9];
 +
 +		write_n32(prio, h2c->dsi);
@@ -294,18 +438,20 @@ diff -ruN a/src/mux_h2.c b/src/mux_h2.c
  	TRACE_LEAVE(H2_EV_RX_FRAME|H2_EV_RX_PRIO, h2c->conn);
  	return 1;
  }
-@@ -5835,6 +5853,10 @@
+@@ -5835,6 +5861,12 @@
  	case MUX_CTL_TEVTS:
  		return h2c->term_evts_log;
  
 +	case MUX_CTL_GET_FP:
-+		*(const struct mux_fp **)output = h2c->fp;
-+		return h2c->fp != NULL;
++		return mux_fp_get(h2c->fp, output);
++
++	case MUX_CTL_DROP_FP:
++		return mux_fp_drop(&h2c->fp);
 +
  	default:
  		return -1;
  	}
-@@ -6552,6 +6574,21 @@
+@@ -6552,6 +6584,21 @@
  	h2c->st0 = H2_CS_FRAME_H;
  
  	/* OK now we have our header list in <list> */
@@ -342,7 +488,7 @@ diff -ruN a/src/mux_quic.c b/src/mux_quic.c
  	}
  
  	TRACE_USER("release mux", QMUX_EV_QCC_END, conn);
-+	free(qcc->fp);
++	mux_fp_free(&qcc->fp);
  	pool_free(pool_head_qcc, qcc);
  
  	if (conn) {
@@ -354,14 +500,34 @@ diff -ruN a/src/mux_quic.c b/src/mux_quic.c
  	qcc->term_evts_log = 0;
  	qcc->err = quic_err_transport(QC_ERR_NO_ERROR);
  
-@@ -4964,6 +4967,10 @@
- 
+@@ -4965,6 +4968,12 @@
  	case MUX_CTL_TEVTS:
  		return qcc->term_evts_log;
-+
-+	case MUX_CTL_GET_FP:
-+		*(const struct mux_fp **)output = qcc->fp;
-+		return qcc->fp != NULL;
  
++	case MUX_CTL_GET_FP:
++		return mux_fp_get(qcc->fp, output);
++
++	case MUX_CTL_DROP_FP:
++		return mux_fp_drop(&qcc->fp);
++
  	default:
  		return -1;
+ 	}
+diff -ruN a/src/quic_rx.c b/src/quic_rx.c
+--- a/src/quic_rx.c
++++ b/src/quic_rx.c
+@@ -1459,6 +1459,14 @@
+ 				            QUIC_EV_CONN_RXPKT, qc, pkt);
+ 			}
+ 			else {
++				if (qel->pktns == qc->apktns) {
++					const int64_t next = MAX(largest_pn, qel->pktns->rx.largest_pn) + 1;
++
++					/* clients number their first packet 0 or 1 */
++					if (pkt->pn != next && !(next == 0 && pkt->pn == 1))
++						qc->flags |= QUIC_FL_CONN_RX_GAP;
++				}
++
+ 				if (!qc_parse_pkt_frms(qc, pkt, qel)) {
+ 					/* Drop the packet */
+ 					TRACE_ERROR("packet parsing failed -> dropped",

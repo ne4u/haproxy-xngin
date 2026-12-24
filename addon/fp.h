@@ -30,6 +30,12 @@ int xngin_syn_ttl(const uint8_t *p, size_t n);
 int xngin_quic_tp(struct xstr hello, struct xstr *tp, char ids[XNGIN_QUIC_TPS_MAX + 1], int *gir);
 int xngin_ja4t(const uint8_t *p, size_t n, char out[XNGIN_JA4T_MAX]);
 int xngin_h2fp(struct xstr rec, struct xbuf *out);
-int xngin_h3fp(struct xstr rec, struct xbuf *out);
+/* <gaps>: the lists of frames and streams may be wrong, "u" stands for them */
+int xngin_h3fp(struct xstr rec, int gaps, struct xbuf *out);
+
+#define XNGIN_H3_SHAPE_MAX 288
+
+/* what the fingerprint tells of a HEADERS frame: qpack|pseudo_header_order|huff */
+size_t xngin_h3_shape(const char *payload, size_t len, char *out, size_t size);
 
 #endif

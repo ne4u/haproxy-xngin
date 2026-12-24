@@ -53,11 +53,21 @@ def record(*items):
     return out
 
 
-def render(L, fn, rec):
+def shape(L, payload):
+    """what is recorded of an HTTP/3 request"""
+    keep, s = exact(payload)
+    out = C.create_string_buffer(288)
+    L.xngin_h3_shape.restype = C.c_size_t
+    n = L.xngin_h3_shape(C.c_void_p(s.p), C.c_size_t(s.n), out, C.c_size_t(288))
+    assert 0 < n < 288
+    return out.raw[:n]
+
+
+def render(L, fn, rec, *gaps):
     keep, s = exact(rec)
     out = Buf()
-    ok = getattr(L, fn)(s, C.byref(out))
-    txt = C.string_at(out.p, out.n).decode() if ok else None
+    ok = getattr(L, fn)(s, *gaps, C.byref(out))
+    txt = C.string_at(out.p, out.n).decode("latin-1") if ok else None
     L.xbuf_free(C.byref(out))
     return txt
 
@@ -193,6 +203,7 @@ def test_h2(lib, case):
     want = h2fp.akamai_fp(settings, wu, prios, list(order))
     assert render(lib, "xngin_h2fp", record(*h2_items(*case))) == want
     assert render(lib, "xngin_h2fp", record(*h2_items(*case)[:-1])) is None
+    assert render(lib, "xngin_h2fp", record(*h2_items(*case)[1:])) is None      # lost SETTINGS are not none
 
 
 def field_sections():
@@ -219,16 +230,26 @@ def test_h3(lib, i):
     vi = fp_oracle.enc_qvarint
     items = [(H3_UNI, struct.pack(">Q", 0)), (H3_SETTINGS, b"".join(vi(a) + vi(b) for a, b in settings)),
              (H3_CTRL, struct.pack(">Q", 0xF0700)), (H3_CTRL, struct.pack(">Q", 0x40)),
-             (H3_UNI, struct.pack(">Q", 3)), (H3_UNI, struct.pack(">Q", 2)), (H3_HEADERS, fs)]
-    got = render(lib, "xngin_h3fp", record(*items)).split("|")
+             (H3_UNI, struct.pack(">Q", 3)), (H3_UNI, struct.pack(">Q", 2)), (H3_HEADERS, shape(lib, fs))]
+    got = render(lib, "xngin_h3fp", record(*items), 0).split("|")
     assert got[0] == fp_oracle.h3_settings_list(settings)
     assert got[1:3] == ["984832,GREASE", "0,3,2"]
     assert got[3] == fp_oracle.qpack_summary(fs)
     assert got[5] == fp_oracle.qpack_huffman(fs)
-    assert render(lib, "xngin_h3fp", record(*items[:-1])) is None
-    assert render(lib, "xngin_h3fp", record(items[-1])) is None
-    cut = render(lib, "xngin_h3fp", record(*items[:-1], (H3_HEADERS | CUT, fs)))
-    assert cut.split("|")[3::2] == ["u", "u"]
+    assert render(lib, "xngin_h3fp", record(*items[:-1]), 0) is None
+    assert render(lib, "xngin_h3fp", record(items[-1]), 0) is None
+    assert render(lib, "xngin_h3fp", record((H3_SETTINGS | CUT, items[1][1]), items[-1]), 0) is None
+    # packets were late: what depends on their order is unknown, the rest is not
+    assert render(lib, "xngin_h3fp", record(*items), 1).split("|") == [got[0], "u", "u", *got[3:]]
+
+
+def test_h3_long_request(lib):
+    """only the first 2048 bytes count, as in nginx-xngin; and no value is kept"""
+    fs = field_sections()[0] + b"\x21x" + b"\x7f" + fp_oracle.enc_qvarint(0)[:0] + b"\xb9\x16" + b"S3CRET" * 500
+    assert len(fs) > 2048 and shape(lib, fs) == b"u|m,s,a,p|u"
+    assert shape(lib, b"") == b"u||u"
+    raw = b"\0\0" + b"\x50\x06S3CRET" + b"\x51\x01/"
+    assert shape(lib, raw) == b"0:0:0:0:2:0:0:0|a,p|" + fp_oracle.qpack_huffman(raw).encode()
 
 
 def test_mutated_records(lib):
@@ -236,16 +257,21 @@ def test_mutated_records(lib):
     rnd = random.Random(7)
     vi = fp_oracle.enc_qvarint
     seeds = [record(*h2_items([(3, 100), (0x0a0a, 0)] * 30, 5, [(3, 0, 0, 200)] * 60, "masp"))]
-    seeds += [record((H3_UNI, bytes(8)), (H3_SETTINGS, vi(6) + vi(123)), (H3_CTRL, bytes(8)), (H3_HEADERS, fs))
+    seeds += [record((H3_UNI, bytes(8)), (H3_SETTINGS, vi(6) + vi(123)), (H3_CTRL, bytes(8)), (H3_HEADERS, shape(lib, fs)))
               for fs in field_sections()]
+    sections = field_sections()
     ours = kvl([("cookie", "a=1; b=2"), ("accept-language", "en"), ("x", "y")])
     for _ in range(20000):
         d = bytearray(rnd.choice(seeds))
         for _ in range(rnd.randrange(1, 6)):
             d[rnd.randrange(len(d))] = rnd.choice([0, 1, 0x7f, 0x80, 0xff, rnd.randrange(256)])
         d = bytes(d[:rnd.randrange(len(d) + 1)])
-        for fn in ("xngin_h2fp", "xngin_h3fp"):
-            assert len(render(lib, fn, d) or "") < 2000
+        assert len(render(lib, "xngin_h2fp", d) or "") < 2000
+        assert len(render(lib, "xngin_h3fp", d, 0) or "") < 2000
+        fs = bytearray(rnd.choice(sections))
+        for _ in range(rnd.randrange(4)):
+            fs[rnd.randrange(len(fs))] = rnd.randrange(256)
+        shape(lib, bytes(fs[:rnd.randrange(len(fs) + 1)]) + bytes(rnd.choice([0, 0, 0, 3000])))
         k = bytearray(ours)
         k[rnd.randrange(len(k))] = rnd.randrange(256)
         keep, s = exact(bytes(k))

@@ -343,6 +343,7 @@ int xngin_syn_ttl(const uint8_t *p, size_t n)
 #define CAP_TYPES       128
 #define CAP_ORDER       128
 #define MAX_SETTINGS    32
+#define MAX_HEADERS     2048    /* looked at of an HTTP/3 request, as in nginx-xngin */
 
 /* next item of a mux's record: 1, or 0 at the end */
 static int rec_next(struct xstr *in, uint8_t *item, int *cut, const uint8_t **p, size_t *n)
@@ -362,7 +363,9 @@ static int rec_next(struct xstr *in, uint8_t *item, int *cut, const uint8_t **p,
 	return 1;
 }
 
-/* settings|window_update|priorities|pseudo_header_order; 0 without a request */
+/* settings|window_update|priorities|pseudo_header_order; 0 without a request,
+ * or without the SETTINGS that every client sends
+ */
 int xngin_h2fp(struct xstr rec, struct xbuf *out)
 {
 	static const char *const letters[] = { [1] = "a", [2] = "m", [3] = "p", [4] = "s" };
@@ -370,7 +373,7 @@ int xngin_h2fp(struct xstr rec, struct xbuf *out)
 	struct list_txt prio = { .cap = CAP_PRIORITIES, .sep = ',' };
 	struct list_txt order = { .cap = CAP_ORDER, .sep = ',' };
 	uint32_t wu = 0, dep;
-	int done = 0, cut;
+	int done = 0, settings = 0, cut;
 	const uint8_t *p;
 	char txt[48];
 	uint8_t item;
@@ -385,6 +388,7 @@ int xngin_h2fp(struct xstr rec, struct xbuf *out)
 				snprintf(txt, sizeof(txt), "%u:%u", id, (unsigned int)be_num(p + i + 2, 4));
 				list_add(&set, (id & 0x0f0f) == 0x0a0a ? "GREASE" : txt);
 			}
+			settings = 1;
 			break;
 		case FP_H2_WU:
 			if (n >= 4)
@@ -406,7 +410,7 @@ int xngin_h2fp(struct xstr rec, struct xbuf *out)
 			break;
 		}
 	}
-	if (!done)
+	if (!done || !settings)
 		return 0;
 	put_list(out, &set);
 	snprintf(txt, sizeof(txt), "|%u|", wu);
@@ -551,7 +555,7 @@ struct qpack {
 static int qpack_str(struct qpack *q, const uint8_t **p, const uint8_t *end, int bits,
                      struct xstr *plain)
 {
-	char *tmp;
+	char tmp[MAX_HEADERS * 8 / 5 + 2];      /* the shortest code has 5 bits */
 	uint64_t n;
 	int coded, len;
 
@@ -560,11 +564,9 @@ static int qpack_str(struct qpack *q, const uint8_t **p, const uint8_t *end, int
 	coded = (**p >> bits) & 1;
 	if (!pfx_int(p, end, bits, &n) || n > (uint64_t)(end - *p))
 		return 0;
-	*plain = xstr2(coded ? NULL : *p, n);
-	/* the shortest code has 5 bits */
-	tmp = malloc(n * 8 / 5 + 2);
-	if (!tmp)
+	if (n > MAX_HEADERS)
 		return 0;
+	*plain = xstr2(coded ? NULL : *p, n);
 	if (coded) {
 		q->huffman++;
 		len = huff_dec(*p, n, tmp, n * 8 / 5 + 1);
@@ -581,7 +583,6 @@ static int qpack_str(struct qpack *q, const uint8_t **p, const uint8_t *end, int
 		if (!memchr(tmp, 0, n) && huff_enc(tmp, NULL) < (int)n)
 			q->longer++;
 	}
-	free(tmp);
 	*p += n;
 	return 1;
 }
@@ -673,17 +674,31 @@ static int qpack_shape(struct qpack *q, const uint8_t *p, const uint8_t *end, ch
 	return 1;
 }
 
+size_t xngin_h3_shape(const char *payload, size_t len, char *out, size_t size)
+{
+	const uint8_t *p = (const uint8_t *)payload;
+	struct qpack q = { .order = { .cap = CAP_ORDER, .sep = ',' } };
+	char txt[128];
+	int known, n;
+
+	known = qpack_shape(&q, p, p + (len < MAX_HEADERS ? len : MAX_HEADERS), txt, sizeof(txt)) &&
+	        len <= MAX_HEADERS;
+	n = snprintf(out, size, "%s|%.*s|%s", known ? txt : "u", (int)q.order.n, q.order.txt,
+	             !known || q.bad || !(q.huffman + q.raw) ? "u" : !q.raw ? "all" :
+	             !q.huffman ? "none" : !q.longer ? "if_shorter" : "mixed");
+	return n > 0 && (size_t)n < size ? n : 0;
+}
+
 /* settings|ctrl_frames|uni_types|qpack|pseudo_header_order|huff; 0 until both
  * the SETTINGS and a request arrived
  */
-int xngin_h3fp(struct xstr rec, struct xbuf *out)
+int xngin_h3fp(struct xstr rec, int gaps, struct xbuf *out)
 {
 	struct list_txt set = { .cap = CAP_SETTINGS, .sep = ';' };
 	struct list_txt ctrl = { .cap = CAP_TYPES, .sep = ',' };
 	struct list_txt uni = { .cap = CAP_TYPES, .sep = ',' };
-	struct qpack q = { .order = { .cap = CAP_ORDER, .sep = ',' } };
-	int settings = 0, headers = 0, known = 0, cut, i;
-	char txt[128] = "u";
+	struct xstr shape = { 0 };
+	int settings = 0, cut, i;
 	const uint8_t *p, *end;
 	uint64_t id, v;
 	uint8_t item;
@@ -711,23 +726,22 @@ int xngin_h3fp(struct xstr rec, struct xbuf *out)
 			type_add(&uni, be_num(p, n < 8 ? n : 8));
 			break;
 		case FP_H3_HEADERS:
-			known = qpack_shape(&q, p, end, txt, sizeof(txt)) && !cut;
-			headers = 1;
+			shape = xstr2(p, n);
 			break;
 		}
 	}
-	if (!settings || !headers)
+	if (!settings || !shape.n || shape.n > XNGIN_H3_SHAPE_MAX)
 		return 0;
 	put_list(out, &set);
 	put_str(out, "|");
-	put_list(out, &ctrl);
+	if (gaps)
+		put_str(out, "u|u");
+	else {
+		put_list(out, &ctrl);
+		put_str(out, "|");
+		put_list(out, &uni);
+	}
 	put_str(out, "|");
-	put_list(out, &uni);
-	put_str(out, "|");
-	put_str(out, known ? txt : "u");
-	put_str(out, "|");
-	put_list(out, &q.order);
-	put_str(out, !known || q.bad || !(q.huffman + q.raw) ? "|u" : !q.raw ? "|all" :
-	             !q.huffman ? "|none" : !q.longer ? "|if_shorter" : "|mixed");
+	xbuf_put(out, shape.p, shape.n);
 	return !out->err;
 }

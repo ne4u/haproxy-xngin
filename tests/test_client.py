@@ -1,10 +1,12 @@
 """What the agent learns about the client, and the bans it pushes."""
 import json
 import re
+import select
 import socket
 import ssl
 import struct
 import subprocess
+import threading
 import time
 
 import pytest
@@ -114,9 +116,9 @@ def test_off_by_default(stack, certs):
     assert not {"ja4t", "ja4h", "h2-fp", "h3-fp", "vars", "ja4"} & set(kv(s, 1))
 
 
-def curl(s, *args):
+def curl(s, *args, port=None):
     p = subprocess.run(["curl", "-sk", "--max-time", "10", "-w", "%{http_version} %{http_code}\n", "-o", "/dev/null",
-                        f"https://127.0.0.1:{s.tls_port}/echo", *args], capture_output=True, text=True)
+                        f"https://127.0.0.1:{port or s.tls_port}/echo", *args], capture_output=True, text=True)
     return p.stdout.split("\n")[0]
 
 
@@ -158,6 +160,94 @@ def test_h3_fingerprint(stack, certs):
     assert len(f) == 6 and re.fullmatch(r"(\d+:\d+|GREASE)(;(\d+:\d+|GREASE))*", f[0]), got["h3-fp"]
     assert set(f[2].split(",")) >= {"0"} and f[4] == "m,s,a,p" and re.fullmatch(r"0:0:0(:\d+){5}", f[3])
     assert "ja4t" not in got and "h2-fp" not in got and got["ja4h"].startswith("ge30nn")
+
+
+def late_relay(port, late):
+    """a UDP port in front of <port> that brings the <late>th 1-RTT packet of a client 30 ms late"""
+    a = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    b = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    a.bind(("127.0.0.1", 0))
+    b.connect(("127.0.0.1", port))
+
+    def run():
+        n, client = 0, None
+        while True:
+            for s in select.select([a, b], [], [])[0]:
+                try:
+                    if s is b:
+                        a.sendto(b.recv(65535), client)
+                        continue
+                    data, client = a.recvfrom(65535)
+                    if not data[0] & 0x80:
+                        n += 1
+                        if n == late:
+                            threading.Timer(.03, b.send, [data]).start()
+                            continue
+                    b.send(data)
+                except OSError:
+                    return
+    threading.Thread(target=run, daemon=True).start()
+    return a.getsockname()[1]
+
+
+def test_h3_fingerprint_with_late_packets(stack, certs):
+    """one client has one list of streams, or none that is known; never another one"""
+    # a connection stays open until its time is over when its last packet is late
+    s = stack(flt="h2-inspect", tls=f"crt {certs}/0.pem", quic=True, glob="tune.quic.fe.max-idle-timeout 2s")
+    seen = {0: set(), 1: set()}
+    for i in range(24):
+        late = i % 6                    # 0: none
+        assert curl(s, "--http3-only", port=late_relay(s.tls_port, late)) == "3 200"
+        got = kv(s, i + 1)
+        if "h3-fp" in got:
+            seen[late > 0].add(got["h3-fp"])
+        else:                           # its SETTINGS were behind the request
+            assert "h3-fp" in got["fp-skipped"]
+    assert len(seen[0]) == 1, seen
+    known = seen[0].pop().split("|")
+    assert "u" not in known
+    unknown = "|".join([known[0], "u", "u", *known[3:]])
+    assert unknown in seen[1] <= {unknown, "|".join(known)}, seen
+
+
+def test_h2_fingerprint_of_reversed_connection(stack):
+    """HAProxy opens the connection, and the peer sends the requests"""
+    edge, reg = lab.free_port(), lab.free_port()
+    s = stack(flt="h2-inspect", glob="expose-experimental-directives", front="bind rhttp@dial/edge", extra=f"""
+frontend edge
+    bind 127.0.0.1:{edge}
+    default_backend to_device
+backend to_device
+    server dev rhttp@
+frontend edge_reg
+    bind 127.0.0.1:{reg} proto h2
+    tcp-request session attach-srv to_device/dev
+    default_backend to_device
+backend dial
+    server edge 127.0.0.1:{reg} proto h2
+""")
+    wait_for(lambda: lab.Client(edge).get("/echo").status == 200, what="the reversed connection")
+    got = kv(s, 1)
+    assert re.fullmatch(r"\d+:\d+(;\d+:\d+)*\|\d+\|0\|m,s,p(,a)?|\d+:\d+(;\d+:\d+)*\|\d+\|0\|m,s,a,p", got["h2-fp"])
+    assert "fp-skipped" not in got
+
+
+def test_h2_record_is_freed(stack):
+    """once the fingerprint is made, an open connection holds nothing more"""
+    s = stack(flt="h2-inspect", nbthread=1)
+    prios = [(2 * i + 3, 0, 0, 1) for i in range(100)]
+    conns = []
+    for i in range(20):
+        c = socket.create_connection(("127.0.0.1", s.port), 5)
+        assert h2fp.h2_handshake(c, [(3, 100)], 5, prios[:100 * (i % 2)], "m,a,s,p", authority="a", scheme="http")
+        conns.append(c)
+        assert kv(s, i + 1)["h2-fp"].startswith("3:100|5|" + ("3:0:0:1," if i % 2 else "0|"))
+    pools = re.findall(r"Pool mux_fp\S* .* (\d+) used \(~(\d+) by thread caches\)", s.cli("show pools"))
+    assert len(pools) == 2 and sum(int(u) for u, _ in pools), pools
+    assert all(u == cached for u, cached in pools), pools
+    # and the fingerprint is still there for the next request
+    conns[1].sendall(h2fp.frame(1, 5, 5, h2fp.headers_block("p,s,a,m", authority="a", scheme="http")))
+    assert kv(s, 21)["h2-fp"].endswith("|m,a,s,p") and kv(s, 21)["h2-fp"].startswith("3:100|5|3:0:0:1,")
 
 
 def test_h3_ja4h_with_and_without_host(stack, certs):

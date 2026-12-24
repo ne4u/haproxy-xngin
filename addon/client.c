@@ -137,6 +137,7 @@ _Static_assert(FP_H2_SETTINGS == (int)MUX_FP_H2_SETTINGS && FP_H2_WU == (int)MUX
                FP_H3_SETTINGS == (int)MUX_FP_H3_SETTINGS && FP_H3_CTRL == (int)MUX_FP_H3_CTRL &&
                FP_H3_UNI == (int)MUX_FP_H3_UNI && FP_H3_HEADERS == (int)MUX_FP_H3_HEADERS,
                "fp.h and mux_fp.h number the items differently");
+_Static_assert(XNGIN_H3_SHAPE_MAX == MUX_FP_SHAPE_MAX, "fp.h and mux_fp.h differ in a size");
 
 /* An HTTP/3 client's SETTINGS may arrive after its first request, which then
  * goes without; the next one has them.
@@ -147,8 +148,8 @@ static void put_h2fp(struct xbuf *b, struct stream *s, struct connection *conn, 
 	const int major = s->txn.http->req.vsn >> 4;
 	const struct mux_fp *fp = NULL;
 	struct xbuf txt = { 0 };
-	struct xstr v;
-	int h3, ok;
+	struct xstr v, kept;
+	int h3, ok, drop;
 
 	if (known(s, "sess.xngin.h2fp", &v)) {
 		xnap_kv_str(b, "h2-fp", v);
@@ -168,15 +169,20 @@ static void put_h2fp(struct xbuf *b, struct stream *s, struct connection *conn, 
 	}
 	h3 = !(fp->seen & (1U << MUX_FP_H2_PSEUDO));
 	v = xstr2(fp->data, fp->len);
-	ok = h3 ? xngin_h3fp(v, &txt) : xngin_h2fp(v, &txt);
+	ok = h3 ? xngin_h3fp(v, fp->gaps, &txt) : xngin_h2fp(v, &txt);
+	/* the record has served its purpose, unless memory was short */
+	drop = !ok && !txt.err;
 	if (ok) {
 		v = xstr2(txt.p, txt.n);
 		remember(s, h3 ? "sess.xngin.h3fp" : "sess.xngin.h2fp", v);
+		drop = known(s, h3 ? "sess.xngin.h3fp" : "sess.xngin.h2fp", &kept);
 		if (!h3 || slim < 2)
 			xnap_kv_str(b, h3 ? "h3-fp" : "h2-fp", v);
 	}
 	if (!ok || (h3 && slim >= 2))
 		skipped(skips, h3 ? "h3-fp" : "h2-fp");
+	if (drop)
+		conn->mux->ctl(conn, MUX_CTL_DROP_FP, NULL);
 	xbuf_free(&txt);
 }
 
@@ -248,6 +254,7 @@ int xngin_client_check(struct xngin_conf *conf, char **err)
 	if (conf->h2_inspect) {
 #ifdef HAVE_MUX_FP
 		mux_fp_on = 1;
+		mux_fp_h3_shape = xngin_h3_shape;
 #else
 		memprintf(err, "'h2-inspect' needs an HAProxy built with patches/0001-*.patch");
 		return 0;
