@@ -1,5 +1,7 @@
+import os
 import socket
 import ssl
+import struct
 import subprocess
 import time
 
@@ -84,6 +86,117 @@ def test_banned_client_is_refused_in_the_handshake(stack, certs):
     s.stats(lambda st: st["verdicts"] == 5)
     assert s.stats()["notifies"] == 5
     assert s.get("/bytes/3").status == 200              # nor is plaintext concerned
+
+
+def u16(*v):
+    return struct.pack(f">{len(v)}H", *v)
+
+
+def vec(b):
+    return u16(len(b)) + b
+
+
+def chrome_hello(alpn=(b"h2", b"http/1.1")):
+    """as Chrome sends it: GREASE, a post-quantum key share, an ECH extension that is made up"""
+    x25519 = subprocess.run("openssl genpkey -algorithm X25519 -outform DER | openssl pkey -inform DER -pubout -outform DER",
+                            shell=True, capture_output=True, check=True).stdout[-32:]
+    protos = b"".join(bytes([len(p)]) + p for p in alpn)
+    exts = [(0x2a2a, b""), (0x0017, b""), (0xff01, b"\0"), (0x000b, b"\x01\0"), (0x0023, b""),
+            (0x000a, vec(u16(0x3a3a, 0x11ec, 0x001d, 0x0017, 0x0018))), (0x0010, vec(protos)),
+            (0x0005, b"\x01\0\0\0\0"), (0x0012, b""), (0x44cd, vec(b"\x02h2")),
+            (0x000d, vec(u16(0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601))),
+            (0x0000, vec(b"\0" + vec(b"a.example"))), (0x002d, b"\x01\x01"),
+            (0x002b, b"\x06" + u16(0x5a5a, 0x0304, 0x0303)), (0x001b, b"\x02" + u16(2)),
+            (0xfe0d, b"\0" + u16(1, 1) + b"\x07" + vec(os.urandom(32)) + vec(os.urandom(144))),
+            (0x0033, vec(u16(0x3a3a) + vec(b"\0") + u16(0x001d) + vec(x25519))), (0x6a6a, b"\0")]
+    body = (u16(0x0303) + os.urandom(32) + b"\x20" + os.urandom(32) +
+            vec(u16(0x4a4a, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8,
+                    0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035)) +
+            b"\x01\0" + vec(b"".join(u16(t) + vec(d) for t, d in exts)))
+    return b"\x01" + len(body).to_bytes(3, "big") + body
+
+
+def first_answer(port, hello, cuts):
+    """the type and the start of the first record that comes back"""
+    c = socket.create_connection(("127.0.0.1", port), 5)
+    parts = [hello[a:b] for a, b in zip((0, *cuts), (*cuts, len(hello)))]
+    for p in parts:
+        c.sendall(b"\x16\x03\x01" + vec(p))
+        time.sleep(0.02)
+    head = b""
+    while len(head) < 7:
+        d = c.recv(65536)
+        if not d:
+            break
+        head += d
+    c.close()
+    return head[0], head[5:7]
+
+
+@pytest.mark.parametrize("cuts", [(), (3,), (1, 700)], ids=["whole", "2 records", "3 records"])
+def test_deny_a_browser(stack, certs, cuts):
+    ja4 = oracle.compute_ja4(chrome_hello())[0]
+    assert ja4.startswith("t13d1516h2_8daaf6152771_")
+    s = stack(tls=f"crt {certs} alpn h2,http/1.1", flt=f"tls-deny {ja4}")
+    for _ in range(3):
+        # fatal, access_denied
+        assert first_answer(s.tls_port, chrome_hello(), cuts) == (21, b"\x02\x31")
+    # ServerHello
+    kind, start = first_answer(s.tls_port, chrome_hello((b"http/1.1",)), cuts)
+    assert (kind, start[:1]) == (22, b"\x02")
+
+
+def test_hello_retry(stack, certs):
+    """the server wants another key: the client's first hello counts, not the second"""
+    s = stack(tls=f"crt {certs} curves P-384", flt=FLT, rules=ban_rule())
+    ctx, sent = client_ctx(), []
+    ctx._msg_callback = lambda conn, way, ver, kind, msg, data: (
+        sent.append(bytes(data)) if way == "write" and getattr(msg, "name", "") == "CLIENT_HELLO" else None)
+    c = connect(s, ctx, "a.example")
+    assert c.sock.version() == "TLSv1.3" and c.get("/bytes/3").status == 200
+    kv = s.stats(lambda st: st["last_request"])["last_request"]
+    assert len(sent) == 2 and sent[0] != sent[1]
+    assert bytes.fromhex(kv["ch-raw"]["bin"]) == sent[0]
+    assert kv["ja4"] == oracle.compute_ja4(sent[0])[0]
+    assert 0 < int(kv["ja4l"].split("_")[0]) < 3000000
+    assert c.get("/ban").status == 403
+    wait_for(lambda: refused(s, ctx), 5, "the ban")
+
+
+@pytest.mark.parametrize("ver", [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3], ids=["1.2", "1.3"])
+def test_resumed_session(stack, certs, ver):
+    s = stack(tls=f"crt {certs}", flt=FLT, rules=ban_rule())
+    ctx = client_ctx()
+    ctx.minimum_version = ctx.maximum_version = ver
+
+    def go(session, uri):
+        c = ctx.wrap_socket(socket.create_connection(("127.0.0.1", s.tls_port), 5),
+                            server_hostname="a.example", session=session)
+        c.sendall(f"GET {uri} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
+        while c.recv(65536):
+            pass
+        return c
+
+    def fields(uri):
+        kv = s.stats(lambda st: (st["last_request"] or {}).get("uri") == uri)["last_request"]
+        assert kv["ja4"] == oracle.compute_ja4(bytes.fromhex(kv["ch-raw"]["bin"]))[0]
+        return kv
+    first = go(None, "/bytes/1")
+    a = fields("/bytes/1")
+    again = go(first.session, "/bytes/2")
+    b = fields("/bytes/2")
+    assert again.session_reused
+    # the extensions that come with a session (pre_shared_key, padding) change the JA4 only
+    assert a["ja4one"] == b["ja4one"]
+    # a banned client does not get in with a session either
+    go(again.session, "/ban")
+
+    def out():
+        try:
+            go(again.session, "/bytes/3")
+        except (ssl.SSLError, ConnectionError) as e:
+            return str(e)
+    assert "DENIED" in wait_for(out, 5, "the ban").upper()
 
 
 def test_ban_expires(stack, certs):

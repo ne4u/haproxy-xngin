@@ -1,8 +1,9 @@
 /* JA4 of the ClientHello, the bans on it and "tls-deny".
  *
- * The hello is captured from OpenSSL's message callback, which runs before
- * the ClientHello callback: by the time HAProxy would pick a certificate the
- * JA4 is known, and a banned client gets an alert instead of a handshake.
+ * The hello is captured from the library's message callback, which runs before
+ * the ClientHello callback (AWS-LC: the certificate selection callback): by the
+ * time HAProxy would pick a certificate the JA4 is known, and a banned client
+ * gets an alert instead of a handshake.
  */
 #include <netinet/tcp.h>
 #include <string.h>
@@ -20,14 +21,14 @@
 
 #include "xngin.h"
 
-#if !defined(HAVE_SSL_CLIENT_HELLO_CB) || defined(OPENSSL_IS_BORINGSSL) || defined(OPENSSL_IS_AWSLC)
+#if !defined(HAVE_SSL_CLIENT_HELLO_CB) || defined(OPENSSL_IS_BORINGSSL)
 #define XNGIN_NO_TLS_INSPECT
 #endif
 
+#ifndef XNGIN_NO_TLS_INSPECT
+
 static int hello_idx = -1;      /* struct xngin_hello of an SSL */
 static int inspect_idx = -1;    /* the proxy, on the SSL_CTX of an inspected bind */
-
-#ifndef XNGIN_NO_TLS_INSPECT
 
 static void hello_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad, int idx,
                        long argl, void *argp)
@@ -124,18 +125,35 @@ static void hello_capture(int write_p, int version, int content_type,
 		free(h);
 }
 
-/* stands in front of HAProxy's own callback, which selects the certificate */
-static int hello_check(SSL *ssl, int *al, void *arg)
+static int hello_refused(const SSL *ssl)
 {
 	const struct proxy *px = SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), inspect_idx);
-	struct xngin_hello *h = SSL_get_ex_data(ssl, hello_idx);
+	const struct xngin_hello *h = SSL_get_ex_data(ssl, hello_idx);
 
-	if (h && px && h->ja4[0] && px_refuses(px, h->ja4)) {
+	return h && px && h->ja4[0] && px_refuses(px, h->ja4);
+}
+
+/* stands in front of HAProxy's own callback, which selects the certificate */
+#ifdef OPENSSL_IS_AWSLC
+static enum ssl_select_cert_result_t hello_check(const SSL_CLIENT_HELLO *hello)
+{
+	if (hello_refused(hello->ssl)) {
+		/* AWS-LC sends "handshake failure" unless an alert is out already */
+		SSL_send_fatal_alert(hello->ssl, SSL_AD_ACCESS_DENIED);
+		return ssl_select_cert_error;
+	}
+	return ssl_sock_switchctx_cbk(hello);
+}
+#else
+static int hello_check(SSL *ssl, int *al, void *arg)
+{
+	if (hello_refused(ssl)) {
 		*al = SSL_AD_ACCESS_DENIED;
 		return SSL_CLIENT_HELLO_ERROR;
 	}
 	return ssl_sock_switchctx_cbk(ssl, al, arg);
 }
+#endif
 
 /* Part of the configuration check, so that "haproxy -c" reports it too. */
 int xngin_tls_check(struct xngin_conf *conf, char **err)
@@ -172,7 +190,11 @@ int xngin_tls_enable(struct xngin_conf *conf, char **err)
 			memprintf(err, "out of memory");
 			return 0;
 		}
+#ifdef OPENSSL_IS_AWSLC
+		SSL_CTX_set_select_certificate_cb(bc->initial_ctx, hello_check);
+#else
 		SSL_CTX_set_client_hello_cb(bc->initial_ctx, hello_check, NULL);
+#endif
 		found = 1;
 	}
 	if (!found)
@@ -192,7 +214,7 @@ const struct xngin_hello *xngin_tls_hello(struct connection *conn)
 
 int xngin_tls_check(struct xngin_conf *conf, char **err)
 {
-	memprintf(err, "'tls-inspect' and 'tls-deny' need OpenSSL's ClientHello callback, which this build has not");
+	memprintf(err, "'tls-inspect' and 'tls-deny' need OpenSSL or AWS-LC, which this build has not");
 	return 0;
 }
 

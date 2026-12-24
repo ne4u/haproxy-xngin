@@ -18,6 +18,7 @@ only, from `../nginx-xngin/test` (or `XNGIN_HARNESS=<its test/harness>`).
 docker build -t haproxy-xngin-dev .
 scripts/build.sh            # build/plain/haproxy
 scripts/build.sh asan       # build/asan/haproxy, address and UB sanitizers
+scripts/build.sh awslc      # build/awslc/haproxy, with AWS-LC in place of OpenSSL (also: awslc-asan)
 scripts/test.sh plain tests -n 6
 scripts/test.sh asan tests -n 6
 scripts/test.sh codec       # the parsers alone, mutated input, sanitizers
@@ -278,7 +279,8 @@ HAProxy's Prometheus exporter has not been tried with them.
 
 - Choosing an agent per request (`balance hash` on a header, say): connections
   are shared.
-- `tls-inspect` needs OpenSSL; AWS-LC and BoringSSL builds refuse it.
+- `tls-inspect` and `tls-deny` need OpenSSL or AWS-LC (tested with 3.5 and
+  5.19); builds with another TLS library refuse them.
 
 ## Licence
 
