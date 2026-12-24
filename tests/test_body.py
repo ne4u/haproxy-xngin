@@ -1,6 +1,7 @@
 """Held request bodies: nothing goes upstream before the agent saw them."""
 import gzip
 import json
+import re
 import socket
 import subprocess
 import threading
@@ -398,6 +399,20 @@ def test_curl_uploads(stack, certs, tmp_path, proto):
                 assert last.split() == [b"2" if proto == "--http2" else b"1.1", want], (n, evil, how)
                 if not evil:
                     assert json.loads(body)["sha"] == sha(f.read_bytes()), (n, how)
+
+
+def test_agent_connection_can_close(stack, certs, tmp_path):
+    """HAProxy must not believe that the applet has more to send once a body went
+    out: it would try forever when the connection closes"""
+    s = stack(tls=f"crt {certs} alpn h2", nbthread=1, flt=HOLD, rules={"rules": [
+        {"match": {"body_contains": "EVIL"}, "verdict": {"action": "deny", "status": 451}}]})
+    f = tmp_path / "f"
+    f.write_bytes(pattern(3000000) + b"EVIL")
+    for _ in range(40):
+        subprocess.run(["curl", "-sk", "--http2", "--data-binary", f"@{f}", f"https://127.0.0.1:{s.tls_port}/echo"],
+                       capture_output=True, timeout=20)
+        flags, = re.findall(r"endp=APPCTX,\w+,(0x\w+)[^\n]*\n[^\n]*\n[^\n]*applet=<XNGIN>", s.cli("show sess all"))
+        assert not int(flags, 16) & 0xc0000     # SE_FL_RCV_MORE, SE_FL_WANT_ROOM
 
 
 def test_many_at_once(stack):

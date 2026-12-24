@@ -10,8 +10,6 @@
 #include <string.h>
 #include <strings.h>
 
-#include <openssl/evp.h>
-
 #include <haproxy/hpack-huff.h>
 
 #include "fp.h"
@@ -60,17 +58,8 @@ static uint64_t be_num(const uint8_t *p, size_t n)
 
 static int hash12(const struct xbuf *b, char out[13])
 {
-	uint8_t md[EVP_MAX_MD_SIZE];
-	int i;
-
 	strcpy(out, "000000000000");
-	if (!b->n)
-		return 1;
-	if (EVP_Digest(b->p, b->n, md, NULL, EVP_sha256(), NULL) != 1)
-		return 0;
-	for (i = 0; i < 6; i++)
-		sprintf(out + 2 * i, "%02x", md[i]);
-	return 1;
+	return !b->n || xngin_hash12(b->p, b->n, out);
 }
 
 static const char *method_code(struct xstr m)
@@ -178,6 +167,10 @@ int xngin_ja4h(struct xstr method, int major, int minor, struct xstr headers, in
 	int referer = 0, cookie = 0, host = 0, ok;
 	struct xval v;
 
+	/* none of them can take more, but for a "host" */
+	xbuf_room(&names, headers.n + 8);
+	if (raw)
+		xbuf_room(&shown, headers.n + 8);
 	while (xnap_kv_next(&in, &name, &v) > 0) {
 		if (major >= 2 && xstr_eq(name, "host")) {
 			host = 1;
@@ -185,8 +178,11 @@ int xngin_ja4h(struct xstr method, int major, int minor, struct xstr headers, in
 		}
 		if (xstr_eq(name, "cookie")) {
 			cookie = 1;
-			if (!c && !(c = malloc(MAX_COOKIES * sizeof(*c))))
+			if (!c && !(c = malloc(MAX_COOKIES * sizeof(*c)))) {
+				xbuf_free(&names);
+				xbuf_free(&shown);
 				return 0;
+			}
 			nc = split_cookies(v.s, c, nc, MAX_COOKIES);
 			continue;
 		}
@@ -220,8 +216,11 @@ int xngin_ja4h(struct xstr method, int major, int minor, struct xstr headers, in
 			xbuf_put(&shown, "host", 4);
 		}
 	}
-	if (nc)
+	if (nc) {
 		qsort(c, nc, sizeof(*c), cmp_cookie);
+		xbuf_room(&fields, headers.n);
+		xbuf_room(&pairs, headers.n);
+	}
 	for (i = 0; i < nc; i++) {
 		if (i) {
 			xbuf_put(&fields, ",", 1);

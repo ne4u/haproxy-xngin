@@ -14,6 +14,7 @@
 #include "xngin.h"
 
 #define LARGE_BUFFER    131072  /* for held bodies, unless "tune.bufsize.large" says */
+#define POOL_CACHE      (4U << 20) /* "tune.memory.hot-size", per thread */
 
 static void free_conf(struct xngin_conf *conf)
 {
@@ -84,7 +85,7 @@ int xngin_conf_check(struct proxy *px, struct flt_conf *fconf)
 		ok = xngin_group_check(conf->steps[i].grp, &err);
 	if (ok && (conf->tls_inspect || conf->tls_deny))
 		ok = xngin_tls_check(conf, &err);
-	ok = ok && xngin_client_check(conf, &err);
+	ok = ok && xngin_client_check(conf, &err) && xngin_vars_init(&err);
 	if (!ok) {
 		ha_alert("proxy '%s': xngin: %s.\n", px->id, err);
 		ha_free(&err);
@@ -434,9 +435,16 @@ static int xngin_parse(char **args, int *cur_arg, struct proxy *px, struct flt_c
 	}
 	if (!finish(conf, cache_size, err))
 		goto fail;
-	/* only bodies that are held, and what goes to the agents, ever use them */
-	if ((conf->req_hold || conf->res_hold) && !global.tune.bufsize_large && global.tune.bufsize < LARGE_BUFFER)
-		global.tune.bufsize_large = LARGE_BUFFER;
+	if (conf->req_hold || conf->res_hold) {
+		/* only bodies that are held, and what goes to the agents, ever use them */
+		if (!global.tune.bufsize_large && global.tune.bufsize < LARGE_BUFFER)
+			global.tune.bufsize_large = LARGE_BUFFER;
+		/* HAProxy's own default keeps hardly any of them: each body would
+		 * fault its memory in again
+		 */
+		if (!global.tune.pool_cache_size)
+			global.tune.pool_cache_size = POOL_CACHE;
+	}
 
 	*cur_arg = i;
 	fconf->id = xngin_id;

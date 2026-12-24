@@ -7,12 +7,17 @@
  * connection goes to another one for the retry, and closes when unused.
  */
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 
 #include <haproxy/api.h>
 #include <haproxy/applet.h>
 #include <haproxy/backend.h>
 #include <haproxy/clock.h>
+#include <haproxy/connection.h>
 #include <haproxy/dynbuf.h>
+#include <haproxy/fd.h>
+#include <haproxy/filters.h>
 #include <haproxy/frontend.h>
 #include <haproxy/global.h>
 #include <haproxy/log.h>
@@ -32,6 +37,8 @@
 #define MAX_STREAMS     4096
 #define ALT_IDLE        10000   /* ms after which an unused second connection closes */
 #define TAP_QUEUE       (4U << 20) /* unsent bytes at which copies stop */
+#define BATCH           32      /* frames kept back to go out together */
+#define DIRECT_MIN      8192    /* bytes from which they skip the buffers */
 
 struct xngin_conn {
 	struct xngin_group *grp;
@@ -48,6 +55,7 @@ struct xngin_conn {
 	int hello_exp;
 	int seen;                       /* when the agent was last heard of */
 	struct server *want;            /* connect to this one; only until it does */
+	char agent[128];                /* "<backend>/<server>", once a stream went there */
 	int used;                       /* when a stream last came or went */
 	unsigned int ctl_sec, ctl_nb;   /* CONTROL frames in the current second */
 	unsigned int ready:1;           /* AGENT_HELLO received */
@@ -107,11 +115,122 @@ static void conn_fail_streams(struct xngin_conn *c)
 	c->nb_streams = 0;
 }
 
-static void conn_put(struct xngin_conn *c, uint8_t type, uint32_t flags,
-                     uint64_t sid, uint64_t fid, struct xstr payload)
+/* What one message sends in one go, see xngin_batch(). The payloads are still
+ * where they came from.
+ */
+static THREAD_LOCAL struct {
+	struct xngin_conn *conn;        /* NULL: every frame goes on at once */
+	unsigned int nb;
+	size_t bytes;
+	struct {
+		uint8_t head[XNAP_FRAME_HEAD_MAX];
+		size_t n;
+		struct xstr payload;
+	} frames[BATCH];
+} batch;
+
+/* The agent's connection, if what is written to its socket now comes right
+ * behind all that was sent before: nothing encrypts or shapes it, and nothing
+ * waits in HAProxy but in the applet's own buffers. Nor may HAProxy be waiting to
+ * take more out of those: it would go on trying when it finds them empty.
+ */
+static struct connection *direct_conn(const struct xngin_conn *c)
 {
-	uint8_t head[XNAP_FRAME_HEAD_MAX];
-	size_t n = xnap_frame_head(head, type, flags, sid, fid, payload.n);
+	const struct stream *s = appctx_strm(c->appctx);
+	struct stconn *sc = s->scb;
+	struct connection *conn = sc_conn(sc);
+
+	if (!c->ready || c->broken || !conn || sc->state != SC_ST_EST || HAS_FILTERS(s) ||
+	    (sc->flags & (SC_FL_ERROR | SC_FL_SHUT_WANTED | SC_FL_SHUT_DONE)) ||
+	    (sc->wait_event.events & SUB_RETRY_SEND) || c_data(&s->req) || sc_ep_have_ff_data(sc) ||
+	    sc_ep_test(sc, SE_FL_ERROR | SE_FL_ERR_PENDING | SE_FL_EOS) ||
+	    (s->scf->flags & (SC_FL_WONT_READ | SC_FL_NEED_BUFF | SC_FL_NEED_ROOM)) ||
+	    sc_ep_test(s->scf, SE_FL_RCV_MORE | SE_FL_WANT_ROOM))
+		return NULL;
+	if (conn->xprt != xprt_get(XPRT_RAW) || !conn->mux || strcmp(conn->mux->name, "PASS") != 0 ||
+	    (conn->flags & (CO_FL_ERROR | CO_FL_SOCK_WR_SH | CO_FL_WAIT_XPRT | CO_FL_FDLESS)) ||
+	    !conn_ctrl_ready(conn) || !fd_send_ready(conn->handle.fd))
+		return NULL;
+	return conn;
+}
+
+/* takes up to <n> bytes off <len>; returns how many */
+static size_t take(size_t *n, size_t len)
+{
+	len = MIN(*n, len);
+	*n -= len;
+	return len;
+}
+
+/* Writes the batch to the socket from where it is, behind what the applet still
+ * has. What the socket does not take is queued. Returns 0 when it cannot be
+ * done that way, and nothing was.
+ */
+static int batch_direct(struct xngin_conn *c)
+{
+	struct connection *conn = direct_conn(c);
+	struct buffer *buf = &c->appctx->outbuf;
+	struct stream *s = appctx_strm(c->appctx);
+	struct iovec iov[3 + 2 * BATCH];
+	struct msghdr msg = { .msg_iov = iov };
+	size_t first, n, len;
+	unsigned int i;
+	ssize_t ret;
+
+	if (!conn)
+		return 0;
+	if (b_data(buf)) {
+		first = b_contig_data(buf, 0);
+		iov[msg.msg_iovlen++] = (struct iovec){ b_head(buf), first };
+		if (first < b_data(buf))
+			iov[msg.msg_iovlen++] = (struct iovec){ b_orig(buf), b_data(buf) - first };
+	}
+	if (c->out.n > c->out_pos)
+		iov[msg.msg_iovlen++] = (struct iovec){ c->out.p + c->out_pos, c->out.n - c->out_pos };
+	for (i = 0; i < batch.nb; i++) {
+		iov[msg.msg_iovlen++] = (struct iovec){ batch.frames[i].head, batch.frames[i].n };
+		if (batch.frames[i].payload.n)
+			iov[msg.msg_iovlen++] = (struct iovec){ (char *)batch.frames[i].payload.p,
+			                                        batch.frames[i].payload.n };
+	}
+
+	do
+		ret = sendmsg(conn->handle.fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+	while (ret < 0 && errno == EINTR);
+	if (ret <= 0) {
+		if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			fd_cant_send(conn->handle.fd);
+		return 0;                       /* an error shows again on the usual way */
+	}
+	n = ret;
+	increment_send_rate(n, 0);
+	s->scf->bytes_in += n;
+	s->scb->bytes_out += n;
+	sc_ep_report_send_activity(s->scb);
+
+	b_del(buf, take(&n, b_data(buf)));
+	c->out_pos += take(&n, c->out.n - c->out_pos);
+	if (c->out_pos == c->out.n)
+		c->out_pos = c->out.n = 0;
+	for (i = 0; i < batch.nb; i++) {
+		len = take(&n, batch.frames[i].n);
+		xbuf_put(&c->out, batch.frames[i].head + len, batch.frames[i].n - len);
+		len = take(&n, batch.frames[i].payload.n);
+		xbuf_put(&c->out, batch.frames[i].payload.p + len, batch.frames[i].payload.n - len);
+	}
+	if (c->out.err)
+		c->broken = 1;
+	if (c->out.n)
+		fd_cant_send(conn->handle.fd);
+	/* the applet has nothing to do, unless its timeout has to start */
+	if (b_data(buf) || c->out.n || c->broken || se_fl_test(c->appctx->sedesc, SE_FL_EXP_NO_DATA))
+		appctx_wakeup(c->appctx);
+	return 1;
+}
+
+/* a frame on its usual way, through the applet */
+static void conn_queue(struct xngin_conn *c, const uint8_t *head, size_t n, struct xstr payload)
+{
 	/* with nothing queued ahead of it, a frame goes where the applet would put it */
 	struct buffer *buf = c->out.n ? NULL : applet_get_outbuf(c->appctx);
 
@@ -127,11 +246,43 @@ static void conn_put(struct xngin_conn *c, uint8_t type, uint32_t flags,
 			c->out.n -= c->out_pos;
 			c->out_pos = 0;
 		}
-		xnap_frame_put(&c->out, type, flags, sid, fid, payload);
-		if (c->out.err)
+		/* all or nothing: a part of a frame would desync the connection */
+		if (xbuf_room(&c->out, n + payload.n)) {
+			xbuf_put(&c->out, head, n);
+			xbuf_put(&c->out, payload.p, payload.n);
+		}
+		else
 			c->broken = 1;
 	}
 	appctx_wakeup(c->appctx);
+}
+
+static void batch_flush(void)
+{
+	unsigned int i;
+
+	if (batch.nb && (batch.bytes < DIRECT_MIN || !batch_direct(batch.conn)))
+		for (i = 0; i < batch.nb; i++)
+			conn_queue(batch.conn, batch.frames[i].head, batch.frames[i].n, batch.frames[i].payload);
+	batch.nb = 0;
+	batch.bytes = 0;
+}
+
+static void conn_put(struct xngin_conn *c, uint8_t type, uint32_t flags,
+                     uint64_t sid, uint64_t fid, struct xstr payload)
+{
+	uint8_t head[XNAP_FRAME_HEAD_MAX];
+
+	if (c != batch.conn) {
+		conn_queue(c, head, xnap_frame_head(head, type, flags, sid, fid, payload.n), payload);
+		return;
+	}
+	if (batch.nb == BATCH)
+		batch_flush();
+	batch.frames[batch.nb].n = xnap_frame_head(batch.frames[batch.nb].head, type, flags, sid, fid, payload.n);
+	batch.frames[batch.nb].payload = payload;
+	batch.bytes += payload.n;
+	batch.nb++;
 }
 
 static void conn_hello(struct xngin_conn *c)
@@ -707,11 +858,29 @@ int xngin_xs_send(struct xngin_xstream *xs, uint8_t type, uint32_t flags, struct
 		xs->state = XS_OPEN;
 		xs->srv = conn_srv(c);
 		xs->sent_at = now_mono_time();
-		snprintf(xs->agent, sizeof(xs->agent), "%s/%s", c->grp->name,
-		         xs->srv ? ((const struct server *)xs->srv)->id : "-");
+		if (!c->agent[0])
+			snprintf(c->agent, sizeof(c->agent), "%s/%s", c->grp->name,
+			         xs->srv ? ((const struct server *)xs->srv)->id : "-");
+		memcpy(xs->agent, c->agent, sizeof(xs->agent));
 	}
 	conn_put(c, type, flags, xs->node.key, xs->fid++, payload);
 	return !c->broken;
+}
+
+/* The frames sent from here to xngin_batch_end() go out together, large ones
+ * without a copy: their payloads have to stay until then.
+ */
+void xngin_batch(const struct xngin_xstream *xs)
+{
+	if (batch.conn != xs->conn)
+		xngin_batch_end();
+	batch.conn = xs->conn;
+}
+
+void xngin_batch_end(void)
+{
+	batch_flush();
+	batch.conn = NULL;
 }
 
 static void xs_close(struct xngin_xstream *xs, int abort)

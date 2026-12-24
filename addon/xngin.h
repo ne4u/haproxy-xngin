@@ -156,6 +156,8 @@ int  xngin_xs_can(const struct xngin_xstream *xs, unsigned int caps);
 int  xngin_xs_congested(const struct xngin_xstream *xs);
 size_t xngin_xs_max_payload(const struct xngin_xstream *xs);
 int  xngin_xs_send(struct xngin_xstream *xs, uint8_t type, uint32_t flags, struct xstr payload);
+void xngin_batch(const struct xngin_xstream *xs);
+void xngin_batch_end(void);
 void xngin_xs_close(struct xngin_xstream *xs);
 void xngin_xs_done(struct xngin_xstream *xs);
 void xngin_xs_reset(struct xngin_xstream *xs);
@@ -206,6 +208,9 @@ struct xngin_hello {
 int  xngin_tls_check(struct xngin_conf *conf, char **err);
 int  xngin_tls_enable(struct xngin_conf *conf, char **err);
 const struct xngin_hello *xngin_tls_hello(struct connection *conn);
+
+/* filter.c */
+int  xngin_vars_init(char **err);
 
 /* config.c */
 extern const char *xngin_id;

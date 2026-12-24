@@ -93,15 +93,6 @@ static void skipped(struct xbuf *skips, const char *name)
 	xbuf_put(skips, name, strlen(name));
 }
 
-static void put_bin(struct xbuf *b, const char *name, struct xstr v)
-{
-	xbuf_varint(b, strlen(name));
-	xbuf_put(b, name, strlen(name));
-	xbuf_put(b, &(uint8_t){ XNAP_T_BIN }, 1);
-	xbuf_varint(b, v.n);
-	xbuf_put(b, v.p, v.n);
-}
-
 /* what the ClientHello and the handshake tell */
 static void put_tls(struct xbuf *b, const struct xngin_hello *h, struct xstr ttl, int slim,
                     struct xbuf *skips)
@@ -124,7 +115,7 @@ static void put_tls(struct xbuf *b, const struct xngin_hello *h, struct xstr ttl
 	else
 		skipped(skips, "ja4l");         /* a request in 0-RTT data */
 	if (!slim)
-		put_bin(b, "ch-raw", raw);
+		xnap_kv_bin(b, "ch-raw", raw);
 	if (!h->quic)
 		return;
 	if (!xngin_quic_tp(raw, &tp, ids, &gir)) {
@@ -136,7 +127,7 @@ static void put_tls(struct xbuf *b, const struct xngin_hello *h, struct xstr ttl
 	if (gir)
 		xnap_kv_bool(b, "quic-gir", 1);
 	if (!slim && tp.n)
-		put_bin(b, "quic-tp", tp);
+		xnap_kv_bin(b, "quic-tp", tp);
 }
 
 #ifdef HAVE_MUX_FP

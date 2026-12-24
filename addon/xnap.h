@@ -8,6 +8,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #define XNAP_VERSION        2
 #define XNAP_MAX_FRAME      16384   /* what we offer, and the default */
@@ -102,16 +103,54 @@ void xbuf_put(struct xbuf *b, const void *p, size_t n);
 void xbuf_free(struct xbuf *b);
 void xbuf_varint(struct xbuf *b, uint64_t v);
 
-void xnap_kv_str(struct xbuf *b, const char *name, struct xstr v);
-void xnap_kv_uint(struct xbuf *b, const char *name, uint8_t type, uint64_t v);
-void xnap_kv_bool(struct xbuf *b, const char *name, int v);
-void xnap_kv_ip(struct xbuf *b, const char *name, const void *addr, int v6);
-void xnap_kv_kvl(struct xbuf *b, const char *name, const struct xbuf *kvl);
-void xnap_ent_str(struct xbuf *b, struct xstr name, struct xstr v);
+void xnap_ent_blob(struct xbuf *b, struct xstr name, uint8_t type, struct xstr v);
+void xnap_ent_uint(struct xbuf *b, struct xstr name, uint8_t type, uint64_t v);
+void xnap_ent_raw(struct xbuf *b, struct xstr name, uint8_t type, const void *v, size_t n);
+
+/* The same by a name that is a constant: inline, so that its length is one too. */
+static inline struct xstr xstr_lit(const char *s)
+{
+	return xstr2(s, strlen(s));
+}
+
+static inline void xnap_ent_str(struct xbuf *b, struct xstr name, struct xstr v)
+{
+	xnap_ent_blob(b, name, XNAP_T_STR, v);
+}
+
+static inline void xnap_kv_str(struct xbuf *b, const char *name, struct xstr v)
+{
+	xnap_ent_blob(b, xstr_lit(name), XNAP_T_STR, v);
+}
+
+static inline void xnap_kv_bin(struct xbuf *b, const char *name, struct xstr v)
+{
+	xnap_ent_blob(b, xstr_lit(name), XNAP_T_BIN, v);
+}
+
+static inline void xnap_kv_uint(struct xbuf *b, const char *name, uint8_t type, uint64_t v)
+{
+	xnap_ent_uint(b, xstr_lit(name), type, v);
+}
+
+static inline void xnap_kv_bool(struct xbuf *b, const char *name, int v)
+{
+	xnap_ent_raw(b, xstr_lit(name), v ? XNAP_T_TRUE : XNAP_T_FALSE, NULL, 0);
+}
+
+static inline void xnap_kv_ip(struct xbuf *b, const char *name, const void *addr, int v6)
+{
+	xnap_ent_raw(b, xstr_lit(name), v6 ? XNAP_T_IPV6 : XNAP_T_IPV4, addr, v6 ? 16 : 4);
+}
+
+static inline void xnap_kv_kvl(struct xbuf *b, const char *name, const struct xbuf *kvl)
+{
+	if (kvl->err)
+		b->err = 1;
+	xnap_ent_blob(b, xstr_lit(name), XNAP_T_KVL, xstr2(kvl->p, kvl->n));
+}
 
 size_t xnap_frame_head(uint8_t *out, uint8_t type, uint32_t flags, uint64_t sid, uint64_t fid, size_t len);
-void xnap_frame_put(struct xbuf *b, uint8_t type, uint32_t flags,
-                    uint64_t sid, uint64_t fid, struct xstr payload);
 int xnap_frame_get(const char *p, size_t n, size_t max,
                    struct xnap_frame *f, size_t *used);
 
@@ -127,5 +166,7 @@ int xnap_verdict_get(struct xstr payload, struct xnap_verdict *v);
 #define XNGIN_JA4_LEN 36
 size_t xngin_ja4(const uint8_t *ch, size_t n, char transport,
                  char out[XNGIN_JA4_LEN + 1], char *one);
+int xngin_hash12(const void *p, size_t n, char out[13]);
+void xngin_hash_free(void);     /* of the calling thread */
 
 #endif

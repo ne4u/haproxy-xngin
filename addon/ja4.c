@@ -55,24 +55,53 @@ static int cmp_u16(const void *a, const void *b)
 	return (int)*(const uint16_t *)a - (int)*(const uint16_t *)b;
 }
 
+static const char hex[] = "0123456789abcdef";
+
 static size_t put_ids(char *out, const uint16_t *ids, size_t n)
 {
 	size_t i, len = 0;
 
-	for (i = 0; i < n; i++)
-		len += sprintf(out + len, i ? ",%04x" : "%04x", ids[i]);
+	for (i = 0; i < n; i++) {
+		if (i)
+			out[len++] = ',';
+		out[len++] = hex[ids[i] >> 12];
+		out[len++] = hex[ids[i] >> 8 & 15];
+		out[len++] = hex[ids[i] >> 4 & 15];
+		out[len++] = hex[ids[i] & 15];
+	}
 	return len;
 }
 
-static int hash12(const char *s, size_t n, char out[13])
+/* Looking the algorithm up takes OpenSSL longer than to hash what we have: each
+ * thread does it once.
+ */
+static __thread EVP_MD_CTX *sha;
+
+void xngin_hash_free(void)
+{
+	EVP_MD_CTX_free(sha);
+	sha = NULL;
+}
+
+/* the first 12 digits of the SHA-256; 0 when it could not be made */
+int xngin_hash12(const void *p, size_t n, char out[13])
 {
 	uint8_t md[EVP_MAX_MD_SIZE];
-	int i;
+	int i, ok;
 
-	if (EVP_Digest(s, n, md, NULL, EVP_sha256(), NULL) != 1)
+	if (sha)
+		ok = EVP_DigestInit_ex(sha, NULL, NULL);
+	else {
+		sha = EVP_MD_CTX_new();
+		ok = sha && EVP_DigestInit_ex(sha, EVP_sha256(), NULL);
+	}
+	if (ok != 1 || EVP_DigestUpdate(sha, p, n) != 1 || EVP_DigestFinal_ex(sha, md, NULL) != 1) {
+		xngin_hash_free();
 		return 0;
-	for (i = 0; i < 6; i++)
-		sprintf(out + 2 * i, "%02x", md[i]);
+	}
+	for (i = 0; i < 12; i++)
+		out[i] = hex[i % 2 ? md[i / 2] & 15 : md[i / 2] >> 4];
+	out[12] = 0;
 	return 1;
 }
 
@@ -85,7 +114,6 @@ static int is_alnum(uint8_t c)
 /* first and last character of the first ALPN value */
 static void alpn_chars(struct rd ext, char out[2])
 {
-	static const char hex[] = "0123456789abcdef";
 	struct rd list, v;
 	uint8_t a, z;
 
@@ -204,20 +232,20 @@ size_t xngin_ja4(const uint8_t *ch, size_t n, char transport,
 	txt = malloc(5 * 2 * MAX_IDS + 2);
 	if (!txt)
 		return 0;
-	ret = !nc || hash12(txt, put_ids(txt, ciphers, nc), b_hash);
+	ret = !nc || xngin_hash12(txt, put_ids(txt, ciphers, nc), b_hash);
 	if (ret && ne) {
 		len = put_ids(txt, exts, ne);
 		if (ns) {
 			txt[len++] = '_';
 			len += put_ids(txt + len, sigs, ns);
 		}
-		ret = hash12(txt, len, c_hash);
+		ret = xngin_hash12(txt, len, c_hash);
 	}
 	if (ret && one) {
 		for (i = 0; i < ne; i++)
 			if (exts[i] != 0x0029 && exts[i] != 0x0015)     /* pre_shared_key, padding */
 				exts[no++] = exts[i];
-		ret = !no || hash12(txt, put_ids(txt, exts, no), o_hash);
+		ret = !no || xngin_hash12(txt, put_ids(txt, exts, no), o_hash);
 	}
 	free(txt);
 	if (!ret)

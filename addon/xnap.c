@@ -91,49 +91,59 @@ void xbuf_varint(struct xbuf *b, uint64_t v)
 	xbuf_put(b, tmp, varint_enc(tmp, v));
 }
 
-static void put_name(struct xbuf *b, struct xstr name, uint8_t type)
+/* Starts an entry whose value takes at most <n> bytes. Returns where that goes,
+ * for ent_end(), or NULL without room: one check for all of the entry.
+ */
+static char *ent(struct xbuf *b, struct xstr name, uint8_t type, size_t n)
 {
-	xbuf_varint(b, name.n);
-	xbuf_put(b, name.p, name.n);
-	xbuf_put(b, &type, 1);
+	char *p;
+
+	if (!xbuf_room(b, 10 + name.n + 1 + n))
+		return NULL;
+	p = b->p + b->n;
+	p += varint_enc((uint8_t *)p, name.n);
+	if (name.n)
+		memcpy(p, name.p, name.n);
+	p += name.n;
+	*p++ = type;
+	return p;
 }
 
-void xnap_ent_str(struct xbuf *b, struct xstr name, struct xstr v)
+static void ent_end(struct xbuf *b, const char *p)
 {
-	put_name(b, name, XNAP_T_STR);
-	xbuf_varint(b, v.n);
-	xbuf_put(b, v.p, v.n);
+	b->n = p - b->p;
 }
 
-void xnap_kv_str(struct xbuf *b, const char *name, struct xstr v)
+void xnap_ent_blob(struct xbuf *b, struct xstr name, uint8_t type, struct xstr v)
 {
-	xnap_ent_str(b, xstr2(name, strlen(name)), v);
+	char *p = ent(b, name, type, 10 + v.n);
+
+	if (!p)
+		return;
+	p += varint_enc((uint8_t *)p, v.n);
+	if (v.n)
+		memcpy(p, v.p, v.n);
+	ent_end(b, p + v.n);
 }
 
-void xnap_kv_uint(struct xbuf *b, const char *name, uint8_t type, uint64_t v)
+void xnap_ent_uint(struct xbuf *b, struct xstr name, uint8_t type, uint64_t v)
 {
-	put_name(b, xstr2(name, strlen(name)), type);
-	xbuf_varint(b, v);
+	char *p = ent(b, name, type, 10);
+
+	if (p)
+		ent_end(b, p + varint_enc((uint8_t *)p, v));
 }
 
-void xnap_kv_bool(struct xbuf *b, const char *name, int v)
+/* a value that says its own length: an address, or none for a boolean */
+void xnap_ent_raw(struct xbuf *b, struct xstr name, uint8_t type, const void *v, size_t n)
 {
-	put_name(b, xstr2(name, strlen(name)), v ? XNAP_T_TRUE : XNAP_T_FALSE);
-}
+	char *p = ent(b, name, type, n);
 
-void xnap_kv_ip(struct xbuf *b, const char *name, const void *addr, int v6)
-{
-	put_name(b, xstr2(name, strlen(name)), v6 ? XNAP_T_IPV6 : XNAP_T_IPV4);
-	xbuf_put(b, addr, v6 ? 16 : 4);
-}
-
-void xnap_kv_kvl(struct xbuf *b, const char *name, const struct xbuf *kvl)
-{
-	if (kvl->err)
-		b->err = 1;
-	put_name(b, xstr2(name, strlen(name)), XNAP_T_KVL);
-	xbuf_varint(b, kvl->n);
-	xbuf_put(b, kvl->p, kvl->n);
+	if (!p)
+		return;
+	if (n)
+		memcpy(p, v, n);
+	ent_end(b, p + n);
 }
 
 /* what goes ahead of <len> bytes of payload; returns its length */
@@ -154,19 +164,6 @@ size_t xnap_frame_head(uint8_t *out, uint8_t type, uint32_t flags, uint64_t sid,
 	return at + n;
 }
 
-void xnap_frame_put(struct xbuf *b, uint8_t type, uint32_t flags,
-                    uint64_t sid, uint64_t fid, struct xstr payload)
-{
-	uint8_t head[XNAP_FRAME_HEAD_MAX];
-	size_t n = xnap_frame_head(head, type, flags, sid, fid, payload.n);
-
-	/* all or nothing: a part of a frame would desync the connection */
-	if (!xbuf_room(b, n + payload.n))
-		return;
-	xbuf_put(b, head, n);
-	xbuf_put(b, payload.p, payload.n);
-}
-
 /************************** decoding **************************/
 
 /* 1: decoded, 0: more bytes needed, -1: malformed */
@@ -176,6 +173,11 @@ static int get_varint(struct xstr *in, uint64_t *v)
 	uint64_t r = 0;
 	size_t i;
 
+	if (in->n && !(*in->p & 0x80)) {        /* most are one byte */
+		*v = *in->p++;
+		in->n--;
+		return 1;
+	}
 	for (i = 0; i < in->n; i++) {
 		uint8_t c = in->p[i];
 
@@ -346,69 +348,114 @@ static int is_line(const struct xval *v)
 	return 1;
 }
 
+enum field_kind {
+	F_STR,          /* any string */
+	F_LINE,         /* one that can go into a header */
+	F_TARGET,       /* likewise, and not empty */
+	F_KVL, F_LIST, F_ACTION, F_STATUS, F_SCORE, F_STREAM, F_TTL,
+};
+
+#define FIELD(name, kind, member) { sizeof(name) - 1, kind, offsetof(struct xnap_verdict, member), name }
+
+static const struct field {
+	uint8_t n, kind;
+	uint16_t at;
+	char name[14];
+} fields[] = {
+	FIELD("action",        F_ACTION, action),
+	FIELD("reason",        F_LINE,   reason),
+	FIELD("score",         F_SCORE,  score),
+	FIELD("status",        F_STATUS, status),
+	FIELD("body",          F_STR,    body),
+	FIELD("vars",          F_KVL,    vars),
+	FIELD("hdr-set",       F_KVL,    hdr_set),
+	FIELD("hdr-unset",     F_LIST,   hdr_unset),
+	FIELD("res-hdr-set",   F_KVL,    res_hdr_set),
+	FIELD("res-hdr-unset", F_LIST,   res_hdr_unset),
+	FIELD("location",      F_TARGET, location),
+	FIELD("content-type",  F_LINE,   content_type),
+	FIELD("body-stream",   F_STREAM, body_stream),
+	FIELD("cache-ttl",     F_TTL,    cache_ttl),
+	FIELD("res-body",      F_STR,    res_body),
+	FIELD("req-body",      F_STR,    req_body),
+	FIELD("req-uri",       F_STR,    req_uri),
+	FIELD("req-args",      F_STR,    req_args),
+};
+
+static const struct field *find_field(struct xstr name)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+		if (name.n == fields[i].n && memcmp(name.p, fields[i].name, name.n) == 0)
+			return &fields[i];
+	return NULL;
+}
+
 /* An entry of the wrong type is skipped as if absent, and neither sets nor
  * clears its field. Returns -1 when the payload does not decode.
  */
 int xnap_verdict_get(struct xstr payload, struct xnap_verdict *v)
 {
+	const struct field *f;
 	struct xstr name;
 	struct xval val;
-	int ret;
+	int is_int, is_uint, ret, ok;
 
 	memset(v, 0, sizeof(*v));
 	while ((ret = xnap_kv_next(&payload, &name, &val)) > 0) {
-		const struct {
-			const char *name;
-			struct xstr *dst;
-			int ok;
-		} str[] = {
-			{ "body",          &v->body,          is_str(&val) },
-			{ "content-type",  &v->content_type,  is_line(&val) },
-			{ "location",      &v->location,      is_line(&val) && val.s.n },
-			{ "reason",        &v->reason,        is_line(&val) },
-			{ "res-body",      &v->res_body,      is_str(&val) },
-			{ "req-body",      &v->req_body,      is_str(&val) },
-			{ "req-uri",       &v->req_uri,       is_str(&val) },
-			{ "req-args",      &v->req_args,      is_str(&val) },
-			{ "hdr-set",       &v->hdr_set,       val.type == XNAP_T_KVL },
-			{ "res-hdr-set",   &v->res_hdr_set,   val.type == XNAP_T_KVL },
-			{ "vars",          &v->vars,          val.type == XNAP_T_KVL },
-			{ "hdr-unset",     &v->hdr_unset,     val.type == XNAP_T_STRLIST },
-			{ "res-hdr-unset", &v->res_hdr_unset, val.type == XNAP_T_STRLIST },
-		};
-		size_t i;
-
-		for (i = 0; i < sizeof(str) / sizeof(str[0]); i++) {
-			if (xstr_eq(name, str[i].name)) {
-				if (str[i].ok)
-					*str[i].dst = val.s;
-				break;
-			}
-		}
-
-		if (xstr_eq(name, "action") && is_str(&val)) {
-			v->action = xstr_eq(val.s, "allow") ? XNAP_ACT_ALLOW :
-			            xstr_eq(val.s, "deny") ? XNAP_ACT_DENY :
-			            xstr_eq(val.s, "redirect") ? XNAP_ACT_REDIRECT :
-			            XNAP_ACT_NONE;
-		}
-		else if (val.type == XNAP_T_INT32 || val.type == XNAP_T_INT64) {
-			if (xstr_eq(name, "status")) {
+		f = find_field(name);
+		if (!f)
+			continue;
+		is_int = val.type == XNAP_T_INT32 || val.type == XNAP_T_INT64;
+		is_uint = val.type == XNAP_T_UINT32 || val.type == XNAP_T_UINT64;
+		ok = 0;
+		switch ((enum field_kind)f->kind) {
+		case F_STR:
+			ok = is_str(&val);
+			break;
+		case F_LINE:
+			ok = is_line(&val);
+			break;
+		case F_TARGET:
+			ok = is_line(&val) && val.s.n;
+			break;
+		case F_KVL:
+			ok = val.type == XNAP_T_KVL;
+			break;
+		case F_LIST:
+			ok = val.type == XNAP_T_STRLIST;
+			break;
+		case F_ACTION:
+			if (is_str(&val))
+				v->action = xstr_eq(val.s, "allow") ? XNAP_ACT_ALLOW :
+				            xstr_eq(val.s, "deny") ? XNAP_ACT_DENY :
+				            xstr_eq(val.s, "redirect") ? XNAP_ACT_REDIRECT :
+				            XNAP_ACT_NONE;
+			break;
+		case F_STATUS:
+			if (is_int) {
 				v->status = val.i;
 				v->has_status = 1;
 			}
-			else if (xstr_eq(name, "score")) {
+			break;
+		case F_SCORE:
+			if (is_int) {
 				v->score = val.i;
 				v->has_score = 1;
 			}
+			break;
+		case F_STREAM:
+			if (is_uint || val.type == XNAP_T_TRUE || val.type == XNAP_T_FALSE)
+				v->body_stream = val.u != 0;
+			break;
+		case F_TTL:
+			if (is_uint)
+				v->cache_ttl = val.u;
+			break;
 		}
-		else if (xstr_eq(name, "body-stream") &&
-		         (val.type == XNAP_T_TRUE || val.type == XNAP_T_FALSE ||
-		          val.type == XNAP_T_UINT32 || val.type == XNAP_T_UINT64))
-			v->body_stream = val.u != 0;
-		else if (xstr_eq(name, "cache-ttl") &&
-		         (val.type == XNAP_T_UINT32 || val.type == XNAP_T_UINT64))
-			v->cache_ttl = val.u;
+		if (ok)
+			*(struct xstr *)((char *)v + f->at) = val.s;
 	}
 	if (v->action == XNAP_ACT_REDIRECT && !v->location.p)
 		v->action = XNAP_ACT_NONE;

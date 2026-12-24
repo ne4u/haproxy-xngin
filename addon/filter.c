@@ -32,7 +32,9 @@
 #include <haproxy/http_ana.h>
 #include <haproxy/http_htx.h>
 #include <haproxy/htx.h>
+#include <haproxy/init.h>
 #include <haproxy/log.h>
+#include <haproxy/pool.h>
 #include <haproxy/proxy.h>
 #include <haproxy/sample.h>
 #include <haproxy/sc_strm.h>
@@ -103,6 +105,8 @@ struct xngin_ctx {
 	int tap_exp;
 };
 
+DECLARE_STATIC_TYPED_POOL(pool_head_ctx, "xngin_ctx", struct xngin_ctx);
+
 /* what a verdict, or the lack of one, comes down to */
 enum { DO_WAIT = 0, DO_PASS = 1, DO_REPLIED = -1 };
 
@@ -116,6 +120,38 @@ static struct xstr ist2x(struct ist s)
 static struct ist x2ist(struct xstr s)
 {
 	return ist2(s.p, s.n);
+}
+
+/* Where a NOTIFY is put together, and its headers. Each thread keeps its own, so
+ * that a request does not have to allocate any.
+ */
+static THREAD_LOCAL struct xbuf notify_buf, list_buf;
+
+static struct xbuf *scratch(struct xbuf *b)
+{
+	b->n = 0;
+	b->err = 0;
+	return b;
+}
+
+static void free_scratch(void)
+{
+	xbuf_free(&notify_buf);
+	xbuf_free(&list_buf);
+	xngin_hash_free();
+}
+
+REGISTER_PER_THREAD_FREE(free_scratch);
+
+/* <v> in decimal, in <out> */
+static struct xstr utoa10(char out[20], uint64_t v)
+{
+	size_t at = 20;
+
+	do
+		out[--at] = '0' + v % 10;
+	while (v /= 10);
+	return xstr2(out + at, 20 - at);
 }
 
 /* headers that describe the body, dropped with it */
@@ -276,28 +312,64 @@ static void set_vars(struct stream *s, struct xstr vars)
 	}
 }
 
-/* sets txn.xngin.<name>; a NULL <p> removes it */
-static void set_var(struct stream *s, const char *name, struct xstr v)
+/* our own variables, whose names are looked up once: at the start */
+enum var_id { V_ACTION, V_REASON, V_SCORE, V_AGENT, V_RTT, V_ERROR, V_CACHE, V_TAP, NB_VARS };
+
+static struct var_desc var_descs[NB_VARS];
+
+int xngin_vars_init(char **err)
+{
+	static const char *const names[NB_VARS] = {
+		[V_ACTION] = "txn.xngin.action", [V_REASON] = "txn.xngin.reason",
+		[V_SCORE] = "txn.xngin.score",   [V_AGENT] = "txn.xngin.agent",
+		[V_RTT] = "txn.xngin.agent_rtt_us", [V_ERROR] = "txn.xngin.error",
+		[V_CACHE] = "txn.xngin.cache",   [V_TAP] = "txn.xngin.tap",
+	};
+	struct arg arg;
+	size_t len;
+	int i;
+
+	for (i = 0; i < NB_VARS && !var_descs[i].name; i++) {
+		len = strlen(names[i]);
+		arg.type = ARGT_STR;
+		arg.data.str = b_make(strdup(names[i]), len + 1, 0, len);
+		if (!arg.data.str.area) {
+			memprintf(err, "out of memory");
+			return 0;
+		}
+		if (!vars_check_arg(&arg, err)) {
+			chunk_destroy(&arg.data.str);
+			return 0;
+		}
+		var_descs[i] = arg.data.var;
+		/* it made a copy of the name, but ours lasts */
+		free((char *)var_descs[i].name);
+		var_descs[i].name = names[i] + len - var_descs[i].name_len;
+		var_descs[i].flags &= ~VDF_NAME_ALLOCATED;
+	}
+	return 1;
+}
+
+/* a NULL <p> removes it */
+static void set_var(struct stream *s, enum var_id id, struct xstr v)
 {
 	struct sample smp;
-	char var[64];
-	int n = snprintf(var, sizeof(var), "txn.xngin.%s", name);
 
 	memset(&smp, 0, sizeof(smp));
 	smp_set_owner(&smp, s->be, s->sess, s, SMP_OPT_FINAL);
 	if (!v.p) {
-		vars_unset_by_name_ifexist(var, n, &smp);
+		var_unset(&var_descs[id], &smp);
 		return;
 	}
 	smp.flags = SMP_F_CONST;
 	smp.data.type = SMP_T_STR;
 	smp.data.u.str = b_make((char *)v.p, v.n, 0, v.n);
-	vars_set_by_name(var, n, &smp);
+	var_set(&var_descs[id], &smp, 0);
 }
 
-static void set_var_txt(struct stream *s, const char *name, const char *txt)
+static void set_var_txt(struct stream *s, enum var_id id, const char *txt)
 {
-	set_var(s, name, xstr2(txt, txt ? strlen(txt) : 0));
+	set_var(s, id, xstr2(txt, txt ? strlen(txt) : 0));
 }
 
 /* The verdict as variables, for logs and rules. The agent's own ones come last
@@ -310,14 +382,14 @@ static void note_verdict(struct stream *s, const struct xngin_xstream *xs, const
 	};
 	char num[24];
 
-	set_var_txt(s, "action", actions[v->action]);
-	set_var(s, "reason", v->reason);
-	snprintf(num, sizeof(num), "%lld", (long long)v->score);
-	set_var_txt(s, "score", v->has_score ? num : NULL);
+	set_var_txt(s, V_ACTION, actions[v->action]);
+	set_var(s, V_REASON, v->reason);
+	if (v->has_score)
+		snprintf(num, sizeof(num), "%lld", (long long)v->score);
+	set_var_txt(s, V_SCORE, v->has_score ? num : NULL);
 	if (xs) {
-		set_var_txt(s, "agent", xs->agent);
-		snprintf(num, sizeof(num), "%u", xs->rtt_us);
-		set_var_txt(s, "agent_rtt_us", num);
+		set_var_txt(s, V_AGENT, xs->agent);
+		set_var(s, V_RTT, utoa10(num, xs->rtt_us));
 	}
 	set_vars(s, v->vars);
 }
@@ -509,7 +581,7 @@ static int reply_status(struct stream *s, int status)
 static int fail_policy(const struct xngin_conf *conf, const struct xngin_step *st, struct stream *s,
                        const char *err, const char *why)
 {
-	set_var_txt(s, "error", err);
+	set_var_txt(s, V_ERROR, err);
 	send_log(conf->px, LOG_WARNING, "xngin: %s (%s), %s\n", why, st->grp->name,
 	         st->fail_open ? "passing" : "answering 503");
 	return st->fail_open ? DO_PASS : reply_status(s, 503);
@@ -542,7 +614,7 @@ static int failed(const struct xngin_conf *conf, const struct xngin_step *st, st
 	if (!xs->committed || xnap_verdict_get(xstr2(xs->verdict.p, xs->verdict.n), &v) < 0)
 		return fail_policy(conf, st, s, err, why);
 	note_verdict(s, xs, &v);
-	set_var_txt(s, "error", err);
+	set_var_txt(s, V_ERROR, err);
 	if (v.action == XNAP_ACT_DENY) {
 		send_log(conf->px, LOG_WARNING, "xngin: %s, answering without the agent's page\n", why);
 		v.body = xstr2(NULL, 0);
@@ -672,36 +744,50 @@ static void put_vars(struct xbuf *b, const struct xngin_conf *conf, struct strea
                      struct xngin_ctx *ctx, int response)
 {
 	struct xstr old = xstr2(ctx->vars.p, ctx->vars.n), name;
-	struct buffer *txt = alloc_trash_chunk();
+	struct xbuf *kvl = scratch(&list_buf);
+	struct buffer *txt;
 	struct xngin_var *var;
-	struct xbuf kvl = { 0 };
 	struct xval was;
 
-	if (LIST_ISEMPTY(&conf->vars) || !txt)
-		goto out;
+	if (LIST_ISEMPTY(&conf->vars) || !(txt = alloc_trash_chunk()))
+		return;
 	list_for_each_entry(var, &conf->vars, list) {
 		txt->data = sess_build_logline(s->sess, s, txt->area, txt->size, &var->fmt);
 		if (response && xnap_kv_next(&old, &name, &was) > 0 && !txt->data)
-			xnap_ent_str(&kvl, name, was.s);
+			xnap_ent_str(kvl, name, was.s);
 		else
-			xnap_ent_str(&kvl, xstr2(var->name, strlen(var->name)), xstr2(txt->area, txt->data));
+			xnap_ent_str(kvl, xstr2(var->name, strlen(var->name)), xstr2(txt->area, txt->data));
 	}
-	xnap_kv_kvl(b, "vars", &kvl);
-	if (!response && !kvl.err) {
+	xnap_kv_kvl(b, "vars", kvl);
+	if (!response && !kvl->err) {
 		ctx->vars.n = 0;
-		xbuf_put(&ctx->vars, kvl.p, kvl.n);
+		xbuf_put(&ctx->vars, kvl->p, kvl->n);
 	}
-	xbuf_free(&kvl);
- out:
 	free_trash_chunk(txt);
+}
+
+/* the same in every NOTIFY about a request; made for the first */
+static void put_id(struct xbuf *b, struct xngin_ctx *ctx)
+{
+	uint64_t id = 0;
+	int i;
+
+	if (!ctx->id[0]) {
+		for (i = 0; i < 32; i++, id >>= 4) {
+			if (i % 16 == 0)
+				id = ha_random64();
+			ctx->id[i] = "0123456789abcdef"[id & 15];
+		}
+	}
+	xnap_kv_str(b, "request-id", xstr2(ctx->id, 32));
 }
 
 static void put_version(struct xbuf *b, const struct http_msg *msg)
 {
-	char vsn[8];
+	/* HAProxy made both of one digit */
+	const char vsn[3] = { '0' + (msg->vsn >> 4), '.', '0' + (msg->vsn & 15) };
 
-	snprintf(vsn, sizeof(vsn), "%d.%d", msg->vsn >> 4, msg->vsn & 15);
-	xnap_kv_str(b, "http-version", xstr2(vsn, strlen(vsn)));
+	xnap_kv_str(b, "http-version", xstr2(vsn, sizeof(vsn)));
 }
 
 /* the request's target without scheme and authority */
@@ -723,7 +809,8 @@ static int save_request(struct xngin_ctx *ctx, const struct xngin_conf *conf, co
 	struct htx *htx = htxbuf(&s->req.buf);
 	struct ist uri = get_target(htx);
 
-	xbuf_put(&ctx->uri, uri.ptr, uri.len);
+	if (conf->res_hold || conf->res_tap)
+		xbuf_put(&ctx->uri, uri.ptr, uri.len);
 	if (conf->res_hold)
 		encode_headers(&ctx->req_hdrs, htx, conf, HDRS_COPY, NULL);
 	if (conf->ja4h_inspect)
@@ -738,7 +825,6 @@ static void put_host(struct xbuf *b, struct ist uri, struct ist host)
 {
 	struct http_uri_parser parser = http_uri_parser_init(uri);
 	struct ist auth = http_parse_authority(&parser, 1);
-	struct xbuf low = { 0 };
 	size_t i;
 
 	if (istlen(auth))
@@ -751,12 +837,9 @@ static void put_host(struct xbuf *b, struct ist uri, struct ist host)
 		host.len--;
 	if (!host.len)
 		return;
-	xbuf_put(&low, host.ptr, host.len);
-	for (i = 0; i < low.n; i++)
-		low.p[i] = tolower((uint8_t)low.p[i]);
-	if (!low.err)
-		xnap_kv_str(b, "host", xstr2(low.p, low.n));
-	xbuf_free(&low);
+	xnap_kv_str(b, "host", ist2x(host));
+	if (!b->err)
+		ist2bin_lc(b->p + b->n - host.len, host);
 }
 
 /* HAProxy marks a request bodyless from its framing, also when it asks for an
@@ -782,7 +865,7 @@ static void notify_request(struct xbuf *b, const struct xngin_conf *conf, struct
 	struct htx *htx = htxbuf(&s->req.buf);
 	struct htx_sl *sl = http_get_stline(htx);
 	struct http_hdr_ctx hdr = { .blk = NULL };
-	struct xbuf hdrs = { 0 };
+	struct xbuf *hdrs = scratch(&list_buf);
 	int tls = conn && conn_is_ssl(conn);
 	const char *str;
 	int len;
@@ -794,9 +877,8 @@ static void notify_request(struct xbuf *b, const struct xngin_conf *conf, struct
 	put_host(b, htx_sl_req_uri(sl), hdr.blk ? hdr.value : IST_NULL);
 	xnap_kv_str(b, "uri", ist2x(get_target(htx)));
 	put_version(b, msg);
-	encode_headers(&hdrs, htx, conf, HDRS_REQ, trim ? trim->skip : NULL);
-	xnap_kv_kvl(b, "headers", &hdrs);
-	xbuf_free(&hdrs);
+	encode_headers(hdrs, htx, conf, HDRS_REQ, trim ? trim->skip : NULL);
+	xnap_kv_kvl(b, "headers", hdrs);
 	if (trim) {
 		xnap_kv_bool(b, "headers-truncated", 1);
 		xnap_kv_str(b, "headers-dropped", xstr2(trim->names.p, trim->names.n));
@@ -805,7 +887,7 @@ static void notify_request(struct xbuf *b, const struct xngin_conf *conf, struct
 	put_vars(b, conf, s, ctx, 0);
 	put_addr(b, "src-ip", "src-port", sc_get_src(s->scf) ? sc_src(s->scf) : NULL);
 	put_addr(b, "dst-ip", "dst-port", sc_get_dst(s->scf) ? sc_dst(s->scf) : NULL);
-	xnap_kv_str(b, "request-id", xstr2(ctx->id, strlen(ctx->id)));
+	put_id(b, ctx);
 	xnap_kv_bool(b, "tls", tls);
 	if (tls) {
 		if ((str = ssl_sock_get_proto_version(conn)))
@@ -921,7 +1003,7 @@ static int build_notify(struct xbuf *b, const struct xngin_conf *conf, const str
 			return 1;
 	}
 	GRP_INC(st->grp, head_oversize);
-	set_var_txt(s, "error", "head-oversize");
+	set_var_txt(s, V_ERROR, "head-oversize");
 	return conf->head == HEAD_TRIM && trim_notify(b, conf, s, ctx, max);
 }
 
@@ -933,7 +1015,7 @@ static void notify_response(struct xbuf *b, const struct xngin_conf *conf, struc
 	struct htx *htx = htxbuf(&s->res.buf);
 	struct http_hdr_ctx hdr = { .blk = NULL };
 	struct ist meth = http_known_methods[txn->meth];
-	struct xbuf hdrs = { 0 };
+	struct xbuf *hdrs = scratch(&list_buf);
 	const struct xngin_hello *hello;
 	size_t n;
 
@@ -943,11 +1025,10 @@ static void notify_response(struct xbuf *b, const struct xngin_conf *conf, struc
 	if (txn->meth != HTTP_METH_OTHER)
 		xnap_kv_str(b, "method", ist2x(meth));
 	xnap_kv_str(b, "uri", xstr2(ctx->uri.p, ctx->uri.n));
-	xnap_kv_str(b, "request-id", xstr2(ctx->id, strlen(ctx->id)));
+	put_id(b, ctx);
 	put_addr(b, "src-ip", NULL, sc_get_src(s->scf) ? sc_src(s->scf) : NULL);
-	encode_headers(&hdrs, htx, conf, HDRS_RES, NULL);
-	xnap_kv_kvl(b, "headers", &hdrs);
-	xbuf_free(&hdrs);
+	encode_headers(hdrs, htx, conf, HDRS_RES, NULL);
+	xnap_kv_kvl(b, "headers", hdrs);
 	put_vars(b, conf, s, ctx, 1);
 	if (http_find_header(htx, ist("content-type"), &hdr, 1))
 		xnap_kv_str(b, "content-type", ist2x(hdr.value));
@@ -1137,13 +1218,15 @@ static void send_body(struct xngin_xstream *xs, struct body *b, const struct cha
 	size_t max = xngin_xs_max_payload(xs), end = b->cut ? limit : b->len;
 	struct xstr v;
 
+	xngin_batch(xs);
 	while (!b->last_sent && (b->sent < end || last)) {
 		v = next_piece(b, chn, MIN(max, end - b->sent));
 		b->last_sent = last && b->sent + v.n == end;
 		if (!xngin_xs_send(xs, XNAP_BODY, b->last_sent ? last : 0, v))
-			return;
+			break;
 		b->sent += v.n;
 	}
+	xngin_batch_end();
 }
 
 /* Puts the stored body back into <htx>, as much as fits. Once all of it is,
@@ -1285,7 +1368,7 @@ static int request_verdict(const struct xngin_conf *conf, const struct xngin_ste
 				discard(body, chn);
 		}
 		else if (v->body_stream) {
-			set_var_txt(s, "error", "repl");
+			set_var_txt(s, V_ERROR, "repl");
 			send_log(conf->px, LOG_ERR, "xngin: no held request body to replace, answering 503\n");
 			return reply_status(s, 503);
 		}
@@ -1422,7 +1505,7 @@ static void bg_landed(struct xngin_xstream *xs)
 		xs->error = "proto";
 	if (!xs->error)
 		xs->error = "down";
-	set_var_txt(xs->strm, "error", xs->error);
+	set_var_txt(xs->strm, V_ERROR, xs->error);
 	if (strcmp(xs->error, "timeout") == 0)
 		GRP_INC(grp, timeouts);
 	else
@@ -1436,7 +1519,7 @@ static int async_step(const struct xngin_conf *conf, const struct xngin_step *st
                       struct stream *s, struct channel *chn)
 {
 	struct body *body = &ctx->req_body;
-	struct xbuf b = { 0 };
+	struct xbuf *b = scratch(&notify_buf);
 	int held = body->hold == HOLD_WAIT;
 
 	if (held && !body->eom && !body->cut) {
@@ -1449,22 +1532,23 @@ static int async_step(const struct xngin_conf *conf, const struct xngin_step *st
 	xngin_xs_reset(&ctx->bg);
 	if (!xngin_xs_async(st->grp, &ctx->bg, s, bg_landed, st->grp)) {
 		GRP_INC(st->grp, shed);
-		set_var_txt(s, "error", "down");
+		set_var_txt(s, V_ERROR, "down");
 		return DO_PASS;
 	}
-	if (!build_notify(&b, conf, st, s, ctx, &ctx->bg)) {
+	if (!build_notify(b, conf, st, s, ctx, &ctx->bg)) {
 		GRP_INC(st->grp, shed);
 		xngin_xs_close(&ctx->bg);
 	}
 	else {
 		GRP_INC(st->grp, async);
-		xngin_xs_send(&ctx->bg, XNAP_NOTIFY, XNAP_F_ASYNC | (held ? XNAP_F_HAS_BODY : 0), xstr2(b.p, b.n));
+		if (held)
+			xngin_batch(&ctx->bg);  /* ends with the body */
+		xngin_xs_send(&ctx->bg, XNAP_NOTIFY, XNAP_F_ASYNC | (held ? XNAP_F_HAS_BODY : 0), xstr2(b->p, b->n));
 		if (held)
 			send_body(&ctx->bg, body, chn, conf->req_max);
 		if (!xngin_xs_expire(&ctx->bg, st->timeout))
 			xngin_xs_close(&ctx->bg);
 	}
-	xbuf_free(&b);
 	return DO_PASS;
 }
 
@@ -1481,8 +1565,7 @@ static int sync_step(const struct xngin_conf *conf, const struct xngin_step *st,
 {
 	struct body *body = &ctx->req_body;
 	struct xngin_xstream *xs = &ctx->req;
-	struct xbuf b = { 0 };
-	int ok;
+	struct xbuf *b;
 
 	if (xs->state == XS_IDLE) {
 		xngin_xs_done(&ctx->bg);
@@ -1497,12 +1580,12 @@ static int sync_step(const struct xngin_conf *conf, const struct xngin_step *st,
 	}
  again:
 	if (xs->state == XS_CONN && xngin_xs_ready(xs)) {
-		ok = build_notify(&b, conf, st, s, ctx, xs);
-		if (ok)
-			xngin_xs_send(xs, XNAP_NOTIFY, body->hold == HOLD_WAIT ? XNAP_F_HAS_BODY : 0, xstr2(b.p, b.n));
-		xbuf_free(&b);
-		if (!ok)
+		b = scratch(&notify_buf);
+		if (!build_notify(b, conf, st, s, ctx, xs))
 			return head_oversize(conf, st, s);
+		if (body->hold == HOLD_WAIT)
+			xngin_batch(xs);        /* ends with the body, below */
+		xngin_xs_send(xs, XNAP_NOTIFY, body->hold == HOLD_WAIT ? XNAP_F_HAS_BODY : 0, xstr2(b->p, b->n));
 		if (!ctx->retried)
 			GRP_INC(st->grp, requests);
 		/* an upload takes the time it takes, "timeout client" bounds it */
@@ -1547,19 +1630,21 @@ static int look_up(const struct xngin_conf *conf, struct xngin_ctx *ctx, struct 
 	struct xngin_group *grp = conf->steps[0].grp;
 	struct buffer *txt = alloc_trash_chunk();
 	struct xnap_verdict v;
-	int ret;
+	int ret = 0;
 
 	if (txt)
 		txt->data = sess_build_logline(s->sess, s, txt->area, txt->size, &conf->cache_key);
-	if (txt && txt->data)
-		xbuf_put(&ctx->cache_key, txt->area, txt->data);
+	if (txt && txt->data) {
+		ret = xngin_cache_get(grp, xstr2(txt->area, txt->data), &ctx->req.verdict, &ctx->req.page);
+		if (ret <= 0)                   /* for what the agent says */
+			xbuf_put(&ctx->cache_key, txt->area, txt->data);
+	}
 	free_trash_chunk(txt);
-	if (!ctx->cache_key.n) {
-		set_var_txt(s, "cache", "bypass");
+	if (!ret && !ctx->cache_key.n) {
+		set_var_txt(s, V_CACHE, "bypass");
 		return 1;
 	}
-	ret = xngin_cache_get(grp, xstr2(ctx->cache_key.p, ctx->cache_key.n), &ctx->req.verdict, &ctx->req.page);
-	set_var_txt(s, "cache", ret > 0 ? "hit" : "miss");
+	set_var_txt(s, V_CACHE, ret > 0 ? "hit" : "miss");
 	if (ret <= 0) {
 		GRP_INC(grp, cache_misses);
 		return ret == 0;
@@ -1589,8 +1674,6 @@ static int request_begin(const struct xngin_conf *conf, struct xngin_ctx *ctx, s
 		send_log(conf->px, LOG_ERR, "xngin: the frontend's xngin filter holds the same bodies, answering 500\n");
 		return reply_status(s, 500);
 	}
-	snprintf(ctx->id, sizeof(ctx->id), "%016llx%016llx",
-	         (ullong)ha_random64(), (ullong)ha_random64());
 	if (!save_request(ctx, conf, s))
 		return reply_status(s, 500);
 	if (conf->req_hold && has_body(s)) {
@@ -1903,7 +1986,7 @@ static void tap_end(struct xngin_ctx *ctx, struct stream *s, const char *how)
 {
 	const uint32_t flags = strcmp(how, "done") ? XNAP_F_TRUNCATED : 0;
 
-	set_var_txt(s, "tap", ctx->tap.state == XS_FAILED ? "aborted" :
+	set_var_txt(s, V_TAP, ctx->tap.state == XS_FAILED ? "aborted" :
 	                      ctx->tap.state == XS_VERDICT ? "done" : how);
 	if (ctx->tap.state == XS_OPEN)
 		xngin_xs_send(&ctx->tap, XNAP_BODY, XNAP_F_LAST | flags, xstr2(NULL, 0));
@@ -1920,7 +2003,7 @@ static void tap_start(const struct xngin_conf *conf, struct xngin_ctx *ctx, stru
 {
 	const struct http_txn *txn = s->txn.http;
 	int64_t clen = content_length(htxbuf(&chn->buf));
-	struct xbuf b = { 0 };
+	struct xbuf *b = scratch(&notify_buf);
 	size_t max;
 
 	if (txn->meth == HTTP_METH_HEAD || txn->status < 200 || txn->status == 204 ||
@@ -1929,31 +2012,30 @@ static void tap_start(const struct xngin_conf *conf, struct xngin_ctx *ctx, stru
 		return;
 	if (!xngin_xs_tap(conf->res.grp, &ctx->tap, s)) {
 		GRP_INC(conf->res.grp, tap_dropped);
-		set_var_txt(s, "tap", "dropped");
+		set_var_txt(s, V_TAP, "dropped");
 		xngin_xs_close(&ctx->tap);
 		return;
 	}
 	max = xngin_xs_max_payload(&ctx->tap);
-	notify_response(&b, conf, s, ctx, clen, max);
-	if (b.err || b.n > max) {
+	notify_response(b, conf, s, ctx, clen, max);
+	if (b->err || b->n > max) {
 		GRP_INC(conf->res.grp, tap_dropped);
-		set_var_txt(s, "tap", "dropped");
+		set_var_txt(s, V_TAP, "dropped");
 		xngin_xs_close(&ctx->tap);
 	}
 	else {
 		GRP_INC(conf->res.grp, tap_sent);
 		xngin_xs_send(&ctx->tap, XNAP_NOTIFY, XNAP_F_ASYNC | (clen ? XNAP_F_HAS_BODY : 0),
-		              xstr2(b.p, b.n));
+		              xstr2(b->p, b->n));
 		if (clen) {
 			ctx->tap_exp = tick_add(now_ms, TAP_TIME);
 			register_data_filter(s, chn, f);
 		}
 		else {
-			set_var_txt(s, "tap", "done");
+			set_var_txt(s, V_TAP, "done");
 			xngin_xs_done(&ctx->tap);
 		}
 	}
-	xbuf_free(&b);
 }
 
 /* copies what passes; the client never waits for it */
@@ -1966,6 +2048,8 @@ static void tap_data(const struct xngin_conf *conf, struct xngin_ctx *ctx, struc
 	struct htx_blk *blk;
 	struct ist v;
 
+	if (ctx->tap.state == XS_OPEN)
+		xngin_batch(&ctx->tap);
 	for (blk = at.blk; blk && len && ctx->tap.state == XS_OPEN; blk = htx_get_next_blk(htx, blk), skip = 0) {
 		n = MIN(htx_get_blksz(blk) - skip, len);
 		len -= n;
@@ -1977,12 +2061,12 @@ static void tap_data(const struct xngin_conf *conf, struct xngin_ctx *ctx, struc
 			if (!n) {
 				GRP_INC(conf->res.grp, tap_trunc_cap);
 				tap_end(ctx, s, "trunc_cap");
-				return;
+				goto out;
 			}
 			if (xngin_xs_congested(&ctx->tap)) {
 				GRP_INC(conf->res.grp, tap_trunc_queue);
 				tap_end(ctx, s, "trunc_queue");
-				return;
+				goto out;
 			}
 			xngin_xs_send(&ctx->tap, XNAP_BODY, 0, xstr2(v.ptr, n));
 			ctx->tap_sent += n;
@@ -1991,6 +2075,8 @@ static void tap_data(const struct xngin_conf *conf, struct xngin_ctx *ctx, struc
 	}
 	/* a response that stalls still ends its copy in time */
 	chn->analyse_exp = ctx->tap.state == XS_OPEN ? ctx->tap_exp : TICK_ETERNITY;
+ out:
+	xngin_batch_end();
 }
 
 /* A verdict on the request gave the body of the response: the server's is read
@@ -2019,7 +2105,7 @@ static int response_step(const struct xngin_conf *conf, struct xngin_ctx *ctx, s
 {
 	const struct xngin_step *st = &conf->res;
 	struct http_txn *txn = s->txn.http;
-	struct xbuf b = { 0 };
+	struct xbuf *b;
 	int64_t clen;
 	int status;
 
@@ -2081,13 +2167,12 @@ static int response_step(const struct xngin_conf *conf, struct xngin_ctx *ctx, s
 
 		if (!xngin_xs_can(&ctx->res, XNAP_CAP_RESP))
 			return release(ctx, s, f, chn);  /* it wants no responses */
-		notify_response(&b, conf, s, ctx, clen, xngin_xs_max_payload(&ctx->res));
-		if (b.err || b.n > xngin_xs_max_payload(&ctx->res)) {
-			xbuf_free(&b);
+		b = scratch(&notify_buf);
+		notify_response(b, conf, s, ctx, clen, xngin_xs_max_payload(&ctx->res));
+		if (b->err || b->n > xngin_xs_max_payload(&ctx->res))
 			return pass_uninspected(conf, ctx, s, f, chn, "head-oversize", "response head too large to inspect");
-		}
-		xngin_xs_send(&ctx->res, XNAP_NOTIFY, empty ? 0 : XNAP_F_HAS_BODY, xstr2(b.p, b.n));
-		xbuf_free(&b);
+		xngin_batch(&ctx->res);         /* ends with the body, below */
+		xngin_xs_send(&ctx->res, XNAP_NOTIFY, empty ? 0 : XNAP_F_HAS_BODY, xstr2(b->p, b->n));
 		if (empty)
 			ctx->res_body.last_sent = 1;
 		if (!ctx->res_retried)
@@ -2267,7 +2352,7 @@ int xngin_same_hold(const struct xngin_conf *a, const struct xngin_conf *b)
 
 static int xngin_attach(struct stream *s, struct filter *f)
 {
-	struct xngin_ctx *ctx = calloc(1, sizeof(*ctx));
+	struct xngin_ctx *ctx = pool_zalloc(pool_head_ctx);
 	struct filter *o;
 
 	if (!ctx)
@@ -2361,7 +2446,7 @@ static void xngin_detach(struct stream *s, struct filter *f)
 	xbuf_free(&ctx->res_body.trailers);
 	xbuf_free(&ctx->uri);
 	xbuf_free(&ctx->req_hdrs);
-	free(ctx);
+	pool_free(pool_head_ctx, ctx);
 	f->ctx = NULL;
 }
 

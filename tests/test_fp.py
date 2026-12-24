@@ -34,7 +34,7 @@ def lib(tmp_path_factory):
         subprocess._USE_VFORK = False
     subprocess.run(["gcc", "-O1", "-g", "-Wall", "-Wextra", "-shared", "-fPIC", "-o", so,
                     *os.environ.get("XNGIN_CFLAGS", "").split(), "-Werror", "-I", lab.ROOT / "addon",
-                    "-isystem", SRC / "include", lab.ROOT / "addon/fp.c", lab.ROOT / "addon/xnap.c",
+                    "-isystem", SRC / "include", lab.ROOT / "addon/fp.c", lab.ROOT / "addon/ja4.c", lab.ROOT / "addon/xnap.c",
                     "-Wno-all", "-Wno-extra", SRC / "src/hpack-huff.c", "-lcrypto"], check=True,
                    env={k: v for k, v in os.environ.items() if k != "LD_PRELOAD"})
     return C.CDLL(str(so))

@@ -203,8 +203,14 @@ HAProxy's Prometheus exporter has not been tried with them.
 - Held bodies may be larger than HAProxy's buffers; each one can take its `-max`
   of memory. One that does not fit in `tune.bufsize` gets a large buffer, and
   only one that does not fit there either is stored elsewhere, which costs more
-  CPU time. A filter that holds bodies sets `tune.bufsize.large` to 128 KiB if
-  the configuration does not set it.
+  CPU time. A filter that holds bodies sets `tune.bufsize.large` to 128 KiB and
+  `tune.memory.hot-size` to 4 MiB (HAProxy's own default is 512 KiB) if the
+  configuration does not set them. The second is memory that each thread keeps
+  for reuse, instead of asking the system for the large buffers again and again.
+- **If most held bodies have about the same size**, a `tune.bufsize` that they
+  fit in together with their headers saves the most CPU time: with 64 KB bodies,
+  `tune.bufsize 81920` did 19 to 33% more requests per second. Every buffer of
+  every connection takes that much memory then, so it is not the default.
 - A server that dies while its response is held gives 502, one that goes silent
   504. Nothing of the held part is sent.
 - **An agent that announces a streamed body and does not deliver it** never
