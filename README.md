@@ -1,81 +1,299 @@
-# haproxy-xngin (prototype)
+# haproxy-xngin
 
-An HAProxy 3.5 filter that asks an external agent about each request and
-response, over the same XNAP v2 protocol as nginx-xngin's module. Agents
-written for that module work unchanged within the limits below: edge-guard,
-mini_waf, crs_waf, leak_watch and corex-plat's policy agent are tested here
-behind both servers, with the same requests, for the same decisions and
-records.
+[![tests](https://github.com/ne4u/haproxy-xngin/actions/workflows/tests.yml/badge.svg)](https://github.com/ne4u/haproxy-xngin/actions/workflows/tests.yml)
 
-It is an addon compiled into HAProxy, not a loadable module: HAProxy has none.
+**Programmable traffic decisions for HAProxy.** A filter that asks an external
+agent, written in any language, what to do with each request and response:
 
-## Build and test
+- **Allow, deny, redirect or rewrite.** An agent can change the target, headers
+  and body of a request, and the headers and body of a response.
+- **Whole bodies, not only headers.** Requests and responses can be held until the
+  agent has seen all of them, or copied to it without delaying anything.
+- **Client fingerprints**: JA4, JA4one, JA4H, JA4T, JA4L, and those of HTTP/2 and
+  HTTP/3. Agents can ban an address, or a JA4 during the TLS handshake.
+- **Built for failure**: timeouts, a second try on another agent, fail open or
+  closed for each agent, chains of agents, and a verdict cache.
 
-Needs Docker. The tests use nginx-xngin's stub agent, codec and vectors, read
-only, from `../nginx-xngin/test` (or `XNGIN_HARNESS=<its test/harness>`).
+Use it for a WAF, bot detection, rate limits, authorization or data leak
+detection: wherever the logic changes faster than `haproxy.cfg`, or is easier to
+write in Go, Rust or Python.
 
-```sh
-docker build -t haproxy-xngin-dev .
-scripts/build.sh            # build/plain/haproxy
-scripts/build.sh asan       # build/asan/haproxy, address and UB sanitizers
-scripts/build.sh awslc      # build/awslc/haproxy, with AWS-LC in place of OpenSSL (also: awslc-asan)
-scripts/test.sh plain tests -n 6
-scripts/test.sh asan tests -n 6
-scripts/test.sh codec       # the parsers alone, mutated input, sanitizers
-
-# optional, for the comparisons with nginx (skipped without them)
-scripts/build-agents.sh                         # nginx-xngin's agents
-scripts/build-policy-agent.sh                   # from ../corex-plat, read only
-scripts/build-nginx.sh <nginx-x.y.z.tar.gz>     # nginx with its module
-scripts/build.sh stock                          # HAProxy without patches/
-scripts/bench.sh <nginx-x.y.z.tar.gz>           # both under load, about 5 minutes
+```
+client ──► HAProxy ──────────────► server
+             │  ▲
+      NOTIFY │  │ VERDICT          allow · deny · redirect · rewrite
+             ▼  │
+            agent                  a process of its own, over a Unix socket or TCP
 ```
 
-To add it to a build of your own: apply `patches/`, copy `addon/` to `xngin/`
-in the HAProxy source tree and add `EXTRA_MAKE=xngin` to `make`.
+It speaks XNAP v2, the protocol of
+[nginx-xngin](https://github.com/ne4u/nginx-xngin) ([specification](https://github.com/ne4u/nginx-xngin/blob/main/SPEC.md)),
+so the same agent serves nginx and HAProxy. It is written in C and compiled into
+HAProxy, because HAProxy has no loadable modules.
+
+> [!NOTE]
+> This is a young project, for HAProxy 3.5 only. It is tested a lot (see
+> [Development](#development)), but not yet known to run in production anywhere.
+
+**Contents:** [Quick start](#quick-start) · [Requirements](#requirements) ·
+[Build](#build) · [The patches](#the-patches-to-haproxy) ·
+[Examples](#example-configurations) · [Writing an agent](#writing-an-agent) ·
+[Reference](#reference) · [Logs and metrics](#logs-and-metrics) ·
+[Performance](#performance) · [Before production](#before-production) ·
+[Development](#development) · [License](#license)
+
+## Quick start
+
+With Docker, Python 3.9 or later, and something that listens on port 8000:
+
+```sh
+git clone https://github.com/ne4u/haproxy-xngin.git
+cd haproxy-xngin
+docker build -f examples/Dockerfile -t haproxy-xngin .
+
+python3 -m http.server 8000 &               # the server
+python3 examples/agent.py 127.0.0.1:9100 &  # the agent
+docker run --rm --network host \
+    -v "$PWD/examples/basic.cfg:/etc/haproxy/haproxy.cfg:ro" haproxy-xngin
+```
+
+`--network host` is for Linux. With Docker Desktop, replace `127.0.0.1` in the
+configuration by `host.docker.internal`, let the agent listen on `0.0.0.0:9100`,
+and use `-p 8080:8080`. Then, from another terminal:
+
+```console
+$ curl -i localhost:8080/blocked
+HTTP/1.1 403 Forbidden
+content-length: 22
+cache-control: no-cache
+content-type: text/plain
+
+Blocked by the agent.
+```
+
+Any other path goes to the server. The decisions are two short functions at the
+top of [`examples/agent.py`](examples/agent.py).
+
+## Requirements
+
+- **HAProxy 3.5.** Tested with 3.5.2, which the patches are made for. HAProxy's
+  internal interfaces change between versions, so other branches do not work.
+- **Linux.** With glibc; it does not compile on Alpine (musl) yet. The build steps below
+  were checked on Debian 13, Ubuntu 24.04 and AlmaLinux 9.
+- **AWS-LC (recommended) or OpenSSL** as the TLS library. The tests run with AWS-LC
+  5.19 and OpenSSL 3.5. For HTTP/3, OpenSSL has to be 3.5.2 or later.
+- **An agent.** Use the one in `examples/` to try it, one of
+  [nginx-xngin's](https://github.com/ne4u/nginx-xngin/tree/main/agents), or your own.
+
+## Build
+
+### 1. Install the compiler and the libraries
+
+Debian and Ubuntu:
+
+```sh
+sudo apt-get install gcc g++ make cmake patch curl git libpcre2-dev
+```
+
+AlmaLinux, Rocky Linux and others like RHEL 9:
+
+```sh
+sudo dnf install gcc gcc-c++ make cmake patch git pcre2-devel
+```
+
+### 2. Compile AWS-LC
+
+**We recommend AWS-LC in place of OpenSSL**, above all for sites with many new TLS
+connections: in our measurements, HAProxy took
+[75 to 80% more of them](#tls-aws-lc-and-openssl) per second than with OpenSSL 3.5.
+HAProxy's developers advise the same where performance matters, for those who can
+upgrade the library regularly
+([The State of SSL Stacks](https://www.haproxy.com/blog/state-of-ssl-stacks)), and
+HAProxy Technologies builds its
+[performance packages](https://www.haproxy.com/downloads) with it.
+
+```sh
+curl -fsSL -o aws-lc-5.19.0.tar.gz https://github.com/aws/aws-lc/archive/refs/tags/v5.19.0.tar.gz
+tar xzf aws-lc-5.19.0.tar.gz
+cmake -S aws-lc-5.19.0 -B aws-lc-build -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/opt/aws-lc -DCMAKE_INSTALL_LIBDIR=lib \
+    -DDISABLE_GO=ON -DDISABLE_PERL=ON -DBUILD_TESTING=OFF
+make -C aws-lc-build -j"$(nproc)"
+sudo make -C aws-lc-build install
+```
+
+This makes a static library, which becomes part of the `haproxy` binary. Your
+distribution does not update it: follow
+[its releases](https://github.com/aws/aws-lc/releases), and compile both again when
+one fixes a security problem. A few HAProxy options do not exist with AWS-LC; its
+configuration manual marks them "Not supported with AWS-LC".
+
+### 3. Compile HAProxy with the filter
+
+Apply the patches, copy `addon/` into the HAProxy source tree as `xngin/`, and
+add `EXTRA_MAKE=xngin` to the `make` options you normally use:
+
+```sh
+git clone https://github.com/ne4u/haproxy-xngin.git
+curl -fsSLO https://www.haproxy.org/download/3.5/src/haproxy-3.5.2.tar.gz
+tar xzf haproxy-3.5.2.tar.gz
+cd haproxy-3.5.2
+patch -p1 < ../haproxy-xngin/patches/0001-mux-record-what-a-client-sends-first.patch
+patch -p1 < ../haproxy-xngin/patches/0002-mux-h1-use-large-buffers-for-messages-held-in-one.patch  # optional
+cp -R ../haproxy-xngin/addon xngin
+make -j"$(nproc)" TARGET=linux-glibc USE_OPENSSL_AWSLC=1 USE_QUIC=1 USE_PCRE2=1 \
+    SSL_INC=/opt/aws-lc/include SSL_LIB=/opt/aws-lc/lib EXTRA_MAKE=xngin
+sudo make install       # to /usr/local/sbin/haproxy
+```
+
+If a package of your distribution already provides HAProxy, run `haproxy -vv`
+first and take over its build options, so that nothing you rely on goes missing.
+
+<details>
+<summary><b>With OpenSSL instead</b></summary>
+
+Your distribution then keeps the TLS library up to date. Skip step 2, install
+`libssl-dev` (Debian, Ubuntu) or `openssl-devel` (RHEL), and use this `make` line in
+step 3:
+
+```sh
+make -j"$(nproc)" TARGET=linux-glibc USE_OPENSSL=1 USE_PCRE2=1 EXTRA_MAKE=xngin
+```
+
+Add `USE_QUIC=1` for HTTP/3 if `openssl version` says 3.5.2 or later. Ubuntu 24.04
+has 3.0, which is too old for that.
+
+</details>
+
+### 4. Check it
+
+```console
+$ haproxy -vv | grep -E 'xngin|Running on SSL'
+Running on SSL library version : AWS-LC 5.19.0
+Built with the xngin filter (XNAP v2)
+```
 
 ## The patches to HAProxy
 
-`patches/0001-mux-record-what-a-client-sends-first.patch` is needed for the
-HTTP/2 and HTTP/3 fingerprints, and for nothing else. HAProxy's HTTP/2 and
-HTTP/3 code decodes a client's first frames and keeps nothing that tells client
-implementations apart, and no addon can see them.
+The filter itself changes nothing in HAProxy. Two patches in
+[`patches/`](patches) add what an addon cannot do from outside:
 
-The patch keeps these frames as sent, up to the first request, in a record of
-at most 2 KiB per connection, and adds calls to read and to free it. It
-interprets nothing: the addon makes the fingerprints, and frees the record then.
-No header of a request is recorded: of an HTTP/3 request only what goes into the
-fingerprint is kept. Without `h2-inspect` in the configuration, nothing is
-recorded or allocated.
+| | what for | without it |
+| --- | --- | --- |
+| [`0001`](patches/0001-mux-record-what-a-client-sends-first.patch), the core patch | HTTP/2 and HTTP/3 fingerprints (`h2-inspect`) | `h2-inspect` is a configuration error; all else works |
+| [`0002`](patches/0002-mux-h1-use-large-buffers-for-messages-held-in-one.patch), optional | speed of held bodies over HTTP/1 | the same behavior, 5 to 9% fewer held 64 KB bodies per second |
 
-`patches/0002-mux-h1-use-large-buffers-for-messages-held-in-one.patch` makes held
-bodies cheaper, and does nothing else. The addon keeps a body that outgrows
-`tune.bufsize` in a large buffer, but HAProxy's HTTP/1 code still receives and
-sends it in steps of 16 KB. With the patch it uses large buffers for such a body
-as well. Messages that are not held are handled as before.
+**0001** keeps a client's first HTTP/2 or HTTP/3 frames as sent, up to the first
+request, in a record of at most 2 KiB per connection. HAProxy decodes these frames
+and keeps nothing that tells client implementations apart. The patch interprets
+nothing: the filter makes the fingerprints, and frees the record then. No request
+header is recorded. Without `h2-inspect` in the configuration, nothing is recorded
+or allocated.
 
-The addon also builds without the patches (`scripts/build.sh stock` does). Then
-`h2-inspect` is a configuration error, and everything else works. JA4, JA4T,
-JA4H and the bans need no patch.
+**0002** touches one file, `src/mux_h1.c`. The filter keeps a body that outgrows
+`tune.bufsize` in one of HAProxy's large buffers, but HAProxy's HTTP/1 code still
+receives and sends it in steps of 16 KB. With the patch it uses large buffers for
+such a body as well. Messages that are not held are handled as before.
+[What it gains](#what-the-optional-patch-gains) is below.
 
-## Configuration
+## Example configurations
 
-```
-global
-    chroot /                        # see below
+Complete files, each loaded by the tests:
 
+| | |
+| --- | --- |
+| [`basic.cfg`](examples/basic.cfg) | one agent decides by the request's head |
+| [`waf.cfg`](examples/waf.cfg) | request bodies and responses held for a WAF, with a backup agent |
+| [`fingerprints.cfg`](examples/fingerprints.cfg) | TLS, TCP, HTTP/2 and HTTP/3 fingerprints for bot detection |
+| [`chain.cfg`](examples/chain.cfg) | a rate limiter, then a WAF, then analytics that nobody waits for |
+| [`tap.cfg`](examples/tap.cfg) | cached verdicts, and copies of responses for leak detection |
+
+The parts are always the same: a `filter xngin` line in a `frontend`, `listen` or
+`backend`, and a `mode tcp` backend with the agents.
+
+```haproxy
 frontend web
     mode http
-    bind :443 ssl crt /etc/haproxy/certs alpn h2,http/1.1
-    filter xngin agent agents request-body hold response hold tls-inspect fail close
+    bind :8080
+    filter xngin agent agents timeout 500ms fail close
     http-request set-header X-Rule %[var(txn.xngin.rule)]
     default_backend app
 
 backend agents
     mode tcp
     timeout server 30s
-    server a1 unix@/run/agent.sock
+    server a1 unix@/run/xngin/agent.sock
+    server a2 unix@/run/xngin/agent2.sock backup
 ```
+
+Some variations of the filter line:
+
+```haproxy
+# hold request bodies up to 1 MB for the agent; larger ones get a 413
+filter xngin agent waf timeout 2s request-body hold request-body-max 1m
+
+# hold HTML and JSON responses, so that the agent can rewrite or withhold them
+filter xngin agent waf response hold response-types text/html,application/json response-oversize fail
+
+# never show credentials to the agent, but tell it who the client certificate names
+filter xngin agent acl header-exclude cookie,authorization var client_dn "%[ssl_c_s_dn]"
+
+# refuse these TLS clients in the handshake, without asking anybody
+filter xngin agent bots tls-inspect tls-deny t13d1516h2_8daaf6152771_02713d6af862
+
+# let this agent take servers of the "app" backend out of rotation
+filter xngin agent health,peers=app
+```
+
+An agent on another machine can be reached over TLS, with certificates checked on
+both sides, by HAProxy's usual `server` options:
+
+```haproxy
+backend agents
+    mode tcp
+    timeout server 30s
+    server a1 agent.internal:9443 ssl verify required ca-file /etc/haproxy/agents-ca.pem verifyhost agent.internal crt /etc/haproxy/client.pem
+```
+
+## Writing an agent
+
+An agent is a server that HAProxy connects to. For each request it gets a NOTIFY
+with the method, target, headers, addresses, TLS details and fingerprints, then
+the body if it is held, and answers with a VERDICT:
+
+```python
+def on_request(req, body):
+    if req["uri"].startswith("/blocked"):
+        return {"action": "deny", "status": 403, "body": "Blocked by the agent.\n"}
+    return {"action": "allow", "hdr-set": {"X-Agent": "seen"}, "vars": {"rule": "default"}}
+```
+
+That is from [`examples/agent.py`](examples/agent.py), which has the whole protocol
+in about 200 lines without dependencies. It is meant for trying things out. For
+real traffic, nginx-xngin has SDKs for Go and Rust.
+
+What a verdict can hold:
+
+| | |
+| --- | --- |
+| `action` | `allow`, `deny` or `redirect` |
+| `status`, `body`, `content-type`, `location` | the answer of a `deny` or `redirect` |
+| `hdr-set`, `hdr-unset`, `req-uri`, `req-args`, `req-body` | changes to the request |
+| `res-hdr-set`, `res-hdr-unset`, `res-body` | changes to the response |
+| `body-stream` | a new body or a deny page of any size follows in pieces |
+| `vars`, `reason`, `score` | for HAProxy's rules and log |
+| `cache-ttl` | seconds the verdict may be reused, with `cache-key` |
+
+Agents can also send commands unasked: `ban-ip`, `ban-ja4`, `cache-drop`,
+`peer-down` and `peer-up`. The
+[specification](https://github.com/ne4u/nginx-xngin/blob/main/SPEC.md) has the details.
+These agents of nginx-xngin run unmodified, and the tests compare their decisions
+behind both servers: `edge-guard` (address lists, rate limits), `mini_waf`,
+`crs_waf` (OWASP Core Rule Set) and `leak_watch` (data leaks).
+
+## Reference
+
+`filter xngin agent <backend> [<option> <value>]...`, all on one line.
 
 **Agents**
 
@@ -131,16 +349,15 @@ backend agents
 The key has to contain everything the agent decides by. With `%[path]` alone,
 one client's verdict is everybody's.
 
+Notes:
+
 - **Agent on a Unix socket:** started as root without a `chroot` line, HAProxy
   3.5 moves into an empty directory and can no longer reach the socket. Set
   `chroot /`, a jail that contains the socket, or use TCP.
 - The agent's `vars` become `txn.xngin.<name>` (other characters than letters,
   digits and `_` turn into `_`), usable in `http-request` rules.
-- The variables, of the last agent that answered: `txn.xngin.action`, `reason`,
-  `score`, `agent` (backend/server), `agent_rtt_us`, `error` (`timeout`, `down`,
-  `proto`, `repl`, `oversize`, `head-oversize`, `range`), `cache` (`hit`, `miss`,
-  `bypass`) and `tap` (`done`, `dropped`, `aborted`, `trunc_cap`, `trunc_queue`,
-  `trunc_timeout`). An agent's own `vars` of the same name win.
+- With several agents, `txn.xngin.action` and the like are those of the last one
+  that answered. An agent's own `vars` of the same name win.
 - **Logging what belongs to the response** (`tap`, a verdict on a response, a
   late asynchronous one): HAProxy writes the log line before the filter sees
   the response, unless `log-format` has a field known only at the end, such as
@@ -150,37 +367,24 @@ one client's verdict is everybody's.
 - `timeout server` of the agents' backend finds dead agents: while streams are
   open the agent is pinged every second it says nothing.
 
-### corex-plat's policy agent
+## Logs and metrics
 
-This is what corex-plat's generated Angie configuration sets up, and what
-`tests/test_policy.py` runs:
+The filter sets these variables, for `log-format` and rules:
 
-```
-frontend web
-    mode http
-    bind :443 ssl crt /etc/haproxy/certs alpn h2,http/1.1
-    bind quic4@:443 ssl crt /etc/haproxy/certs alpn h3
-    filter xngin agent policy timeout 6s tls-inspect tcp-inspect ja4h-inspect ja4h-h3-host h2-inspect request-body hold request-body-max 1m response hold response-body-max 1m var listener_id "7" var listener_name "web" var waf_profile "strict" var proxy "%[hostname]" var unique_id "%[var(txn.xngin.unique_id)]" var ssl_cipher "%[ssl_fc_cipher]" var backend_id "3"
-    default_backend app
+| `txn.xngin.…` | |
+| --- | --- |
+| `action`, `reason`, `score` | the verdict |
+| `agent`, `agent_rtt_us` | who answered (backend/server), and how fast |
+| `error` | why there was no verdict: `timeout`, `down`, `proto`, `repl`, `oversize`, `head-oversize`, `range` |
+| `cache` | `hit`, `miss` or `bypass` |
+| `tap` | how the copy of the response ended: `done`, `dropped`, `aborted`, `trunc_cap`, `trunc_queue`, `trunc_timeout` |
+| any other name | what the agent sent in `vars` |
 
-backend policy
-    mode tcp
-    timeout server 30s
-    server a1 unix@/run/policy-agent.sock
+```haproxy
+log-format "%ci %HM %HU %ST %B action=%[var(txn.xngin.action)] agent=%[var(txn.xngin.agent)] error=%[var(txn.xngin.error)]"
 ```
 
-- `timeout 6s` leaves room for the agent's 5 second tarpit.
-- `ja4h-h3-host` gives HTTP/3 clients the JA4H they have behind Angie.
-- `response tap` is Angie's `xngin_response async`: leak watch then logs and
-  cannot deny.
-- `backend_id` is sent before HAProxy has chosen a backend, so it has to come
-  from the frontend: a fixed value, or a `map()` on the host.
-- corex-plat itself only generates Angie configuration. Nothing there writes
-  this file, reads HAProxy's log, or shows its statistics.
-
-## Metrics
-
-The agents' backend carries the counters: `xngin_*` columns of `show stat`.
+The agents' backend carries the counters, as `xngin_*` columns of `show stat`.
 HAProxy's Prometheus exporter has not been tried with them.
 
 | Counter | |
@@ -195,110 +399,159 @@ HAProxy's Prometheus exporter has not been tried with them.
 | `cache_hits`, `cache_misses` | |
 | `control`, `control_dropped` | control messages carried out, and refused |
 
-## Behaviour worth knowing
+## Performance
 
-- One agent connection per thread and agents' backend, shared by all streams and
-  filter lines. `balance` therefore chooses per connection, not per request.
-- **A second try:** when an agent does not answer in time or its connection is
-  lost, the request or response is sent once more, to another usable server of
-  the backend if there is one. It needs the whole body, and no part of an answer
-  yet. So the wait can reach twice the `timeout`.
-- **Asynchronous agents** never delay a request, except that a held body is read
-  first. The agent is not told while no connection is ready, as for the first
-  request of each thread. A verdict that comes after the next agent is asked, or
-  after the end of the request, is ignored.
-- A retry, a chain or an asynchronous agent sees the client's own JA4H, not that
-  of the edited request.
-- Held bodies may be larger than HAProxy's buffers; each one can take its `-max`
-  of memory. One that does not fit in `tune.bufsize` gets a large buffer, and
-  only one that does not fit there either is stored elsewhere, which costs more
-  CPU time. A filter that holds bodies sets `tune.bufsize.large` to 128 KiB and
-  `tune.memory.hot-size` to 4 MiB (HAProxy's own default is 512 KiB) if the
-  configuration does not set them. The second is memory that each thread keeps
-  for reuse, instead of asking the system for the large buffers again and again.
-- A held body goes to the agent as it arrives. One that comes in quickly is sent in
-  fewer, larger pieces: up to 64 KB of it wait for more, for 1 to 2 ms at most.
-- **If most held bodies have about the same size**, a `tune.bufsize` that they
-  fit in together with their headers saves the most CPU time: with 64 KB bodies,
-  `tune.bufsize 81920` did 13 to 17% more requests per second, and 23 to 30% more
-  without the second patch. Every buffer of every connection takes that much
-  memory then, so it is not the default.
-- A server that dies while its response is held gives 502, one that goes silent
-  504. Nothing of the held part is sent.
-- **An agent that announces a streamed body and does not deliver it** never
-  lets the original through, whatever `fail` says: a new body gives 503, a deny
-  page the bare status.
-- **A copied response (`tap`)** is never delayed. The copy ends early, marked
-  as cut, after `response-body-max` or 10 seconds, or when the agent falls
-  4 MiB behind; there is none when the agent has half its streams in use.
-- An agent that does not announce the response capability is not asked about
-  responses; they pass, held or not, as in nginx-xngin.
-- `res-hdr-set` of `set-cookie` replaces the cookie of that name only.
-- A new body drops the headers that describe the old one, `Content-Encoding`
-  and `ETag` among them, as in nginx-xngin. An agent that compresses its new
-  body has to send `content-encoding` along.
-- **Bans belong to the agents' backend that gave them**, and hold in every
-  `filter xngin` line that has it as an `agent`: a banned address gets 403, a
-  banned JA4 an `access_denied` alert on listeners with `tls-inspect`. A ban only
-  ever gets longer: a shorter one, or one of 0 seconds, changes nothing. At most
-  10000 of each kind are kept. A client that sends no SNI has another JA4 than
-  the same client with SNI; so has QUIC.
-- JA4 bans of an agent used only in a `backend` section's filter have no effect:
-  the handshake is over before HAProxy chooses the backend. The same goes for
-  bans of either kind from an agent that is only a `response-agent`.
-- **`peer-down`** puts a server into forced maintenance, by HAProxy's name for it
-  or by address and port, until its time is over or `peer-up`. A server that is
-  already in maintenance is left alone. One that is put there by hand *while* an
-  agent has it down comes back with the agent's mark.
-- JA4H counts a header `host`, the last one, for HTTP/2, and none for HTTP/3, as
-  nginx does. Angie counts one for both: `ja4h-h3-host`.
-- `ja4l` has the TTL only with `tcp-inspect`, and `00` without.
-- `ja4h-raw` contains cookies. It is not sent when `header-exclude` or
-  `header-include` keeps the cookies from the agent.
-- `tcp-inspect` takes the saved SYN, which the kernel gives out once: HAProxy's
-  own `fc_saved_syn` is empty then. Behind another proxy it describes that one.
-- The first request of an HTTP/3 connection can come before the client's
-  SETTINGS and has no `h3-fp` then, as in nginx-xngin.
-- When packets of an HTTP/3 client arrive late, are lost or change places before
-  its first request is read, its control frames and streams may be incomplete or
-  in another order. The second and the third part of `h3-fp` are `u` then:
-  `1:0;7:0|u|u|...`. nginx-xngin sends the lists as they arrived, so that one
-  client has many fingerprints there. Rules on `h3-fp` should not need these two.
-- Under `response hold`, as in nginx-xngin: the client's `Range` is not
-  forwarded unless `response-range` says so (it could fetch in pieces what it is
-  denied), SSE and gRPC responses pass uninspected, and interim responses (103)
-  lose their headers.
-- Two things differ from nginx-xngin under `response hold`. The agent sees the
-  client's `Range`, which nginx-xngin takes out before it asks. And it is asked
-  about responses without a body too (to HEAD, 204, 304), so that limits on
-  response codes and rules on response headers cover them; nginx-xngin lets them
-  pass. Each of them waits for the agent.
-- `res-body` in a verdict on a request replaces the server's response, which is
-  read and dropped. No agent is asked about it then.
-- Under `request-body hold`, a gRPC call that streams requests stalls until the
-  limit is reached or `timeout client` ends it.
-- `http-request wait-for-body` does not see more of a held body than fits
-  HAProxy's buffer. Declare `filter xngin` before `filter compression`.
-- A client that closes its sending side after the request needs
-  `no option abortonclose`, which HAProxy 3.5 turned on by default.
-- Behind another proxy, set the client address before the filter asks:
-  `http-request set-src` runs too late. Use `accept-proxy`, or
-  `tcp-request inspect-delay 5s` with
-  `tcp-request content set-src hdr(x-forwarded-for,-1) if HTTP`.
-- What is too much for the agent's frame limit goes first of the optional fields
-  (`ch-raw`, `ja4h-raw`, `quic-tp`, `h3-fp`), then `head-oversize` decides. With
-  `trim`, an agent that ignores `headers-truncated` misses what was left out.
+HAProxy with this filter against nginx 1.31.11 with nginx-xngin's module, in turns
+on the same machine: two threads or worker processes, 64 connections, and the same
+C agent, which answers at once. Medians of three rounds of two seconds.
 
-## Not implemented
+| | HAProxy, req/s | nginx, req/s | filter's CPU time, HAProxy | nginx |
+| --- | ---: | ---: | ---: | ---: |
+| *no filter, 1 KB response* | *195,400* | *202,800* | | |
+| ask an agent about the request | 129,300 | 163,100 | 5.2 µs | 2.3 µs |
+| the same, `mode=async` | 137,800 | 161,400 | 4.3 µs | 2.5 µs |
+| verdict from the cache | 172,600 | 193,800 | 1.4 µs | 0.4 µs |
+| two agents in turn | 107,600 | 140,500 | 8.3 µs | 4.3 µs |
+| request, and 1 KB response held | 102,200 | 143,800 | 9.4 µs | 3.9 µs |
+| *no filter, 64 KB response* | *80,000* | *109,600* | | |
+| request, and 64 KB response held | 51,700 | 65,400 | 13.7 µs | 12.4 µs |
+| *no filter, 64 KB request body* | *62,300* | *108,000* | | |
+| 64 KB request body held | 55,100 | 79,500 | 4.2 µs | 6.6 µs |
 
-- Choosing an agent per request (`balance hash` on a header, say): connections
-  are shared.
-- `tls-inspect` and `tls-deny` need OpenSSL or AWS-LC (tested with 3.5 and
-  5.19); builds with another TLS library refuse them.
+CPU time is per request, over the same traffic without the filter. With a single
+connection, asking an agent adds 36 µs to a request (nginx: 31 µs).
 
-## Licence
+nginx is faster in every row. Part of that is not the filter: with 64 KB bodies,
+HAProxy's default buffers of 16 KB cost it more.
 
-None chosen yet. HAProxy is GPL v2 or later (its headers LGPL), so a binary
-with this addon can only be passed on under terms compatible with the GPL.
-nginx-xngin's licence (Apache 2.0 with Commons Clause) is not. The code here
-was written for this repository; none was copied from HAProxy or nginx-xngin.
+### What the optional patch gains
+
+Held 64 KB bodies over HTTP/1, requests per second. Medians of three runs of each
+build, in turns:
+
+| | without `0002` | with `0002` | |
+| --- | ---: | ---: | ---: |
+| request body held | 50,100 | 54,600 | +9% |
+| response held | 48,700 | 51,800 | +6% |
+
+### Larger buffers
+
+If most of your traffic is bodies of about the same size, a `tune.bufsize` they
+fit in helps more than anything else. `tune.bufsize 81920`, with both patches:
+
+| 64 KB | default | `tune.bufsize 81920` | |
+| --- | ---: | ---: | ---: |
+| request body, no filter | 62,300 | 102,700 | +65% |
+| request body held | 55,100 | 65,900 | +20% |
+| response, no filter | 80,000 | 99,100 | +24% |
+| response held | 51,700 | 59,200 | +14% |
+
+Every buffer of every connection then takes 80 KB, which is why it is not the
+default.
+
+### TLS: AWS-LC and OpenSSL
+
+HAProxy with AWS-LC 5.19 and with OpenSSL 3.5, requests per second:
+
+| | OpenSSL | AWS-LC | |
+| --- | ---: | ---: | ---: |
+| new connection each, no filter | 8,100 | 14,600 | +80% |
+| new connection each, `tls-inspect ja4h-inspect` | 6,900 | 12,100 | +75% |
+| connections kept, no filter | 147,000 | 158,400 | +8% |
+| connections kept, `tls-inspect ja4h-inspect` | 97,900 | 103,200 | +5% |
+
+### How this was measured
+
+On an Apple M3 Pro in Docker Desktop's Linux VM, with client, agent and server on
+the same machine but on CPUs of their own. Such numbers compare; they do not
+predict what your hardware does, and a real agent will cost more than the filter.
+To repeat it:
+
+```sh
+scripts/build.sh                                    # both patches
+scripts/bench.sh nginx-1.31.11.tar.gz               # the first table, about 5 minutes
+
+scripts/build.sh one && scripts/build.sh awslc
+scripts/bench.sh nginx-1.31.11.tar.gz --build one --lanes "response 64k,body 64k"
+scripts/bench.sh nginx-1.31.11.tar.gz --bufsize 81920
+scripts/bench.sh nginx-1.31.11.tar.gz --build awslc --lanes "plain handshake,handshake + JA4/H"
+```
+
+## Before production
+
+- **Choose what happens without a verdict.** `fail close`, the default, answers
+  503: an agent that is down takes the site down. `fail open` lets everything pass
+  uninspected. Add a second agent as `backup` either way.
+- **Mind the limits.** Under `response-oversize pass`, the default, a response
+  larger than `response-body-max` is not inspected. Use `fail` with `fail close` if
+  the agent must see everything.
+- **Plan the memory.** Each held body can take its `-max` of memory, and one that
+  does not fit in `tune.bufsize` takes at least a 128 KiB buffer.
+- **The agent sees everything** the client sends, cookies and passwords included,
+  unless `header-exclude` or `header-include` says otherwise. Protect its socket,
+  and use TLS over a network.
+- **Behind another proxy** or load balancer, use `accept-proxy`, or the agent sees
+  that one's address. JA4T then describes it as well.
+- **`filter xngin` goes before `filter compression`**, so that the agent sees
+  plain bodies. A body the server compressed reaches it compressed.
+
+[docs/behavior.md](docs/behavior.md) has the details: retries, streaming, ranges,
+interim responses, bans, fingerprints, and what differs from nginx-xngin.
+
+### Limitations
+
+- An agent cannot be chosen per request (as with `balance hash` on a header):
+  each thread keeps one connection to each agents' backend.
+- While a request body is held, a gRPC call that streams its requests stalls until
+  the limit is reached or `timeout client` ends it.
+- `tls-inspect` and `tls-deny` are refused in builds with other TLS libraries than
+  AWS-LC and OpenSSL.
+
+## Development
+
+Needs Docker. Everything is built and tested in a container. The tests use the
+stub agent and test vectors of nginx-xngin, from a checkout next to this one:
+
+```sh
+git clone https://github.com/ne4u/nginx-xngin.git ../nginx-xngin
+
+scripts/build.sh                    # build/plain/haproxy
+scripts/test.sh plain tests -n 6
+
+scripts/build.sh asan               # address and undefined behavior sanitizers
+scripts/test.sh asan tests -n 6
+scripts/test.sh codec               # the parsers alone, on mutated input
+```
+
+`scripts/build.sh` downloads HAProxy and checks its checksum. Other variants:
+`awslc` and `awslc-asan` (AWS-LC in place of OpenSSL), `one` (the first patch only)
+and `stock` (no patches).
+
+These are optional, and tests that need them are skipped without them:
+
+```sh
+scripts/build-agents.sh                         # nginx-xngin's agents
+scripts/build-nginx.sh <nginx-x.y.z.tar.gz>     # nginx with nginx-xngin's module
+scripts/build-policy-agent.sh                   # from a checkout in ../corex-plat
+```
+
+| | |
+| --- | --- |
+| `addon/filter.c` | the filter: requests, responses, applying verdicts |
+| `addon/conn.c`, `xnap.c` | connections to the agents; the protocol |
+| `addon/config.c`, `group.c` | the configuration, counters, choice of an agent |
+| `addon/client.c`, `tls.c`, `ja4.c`, `fp.c` | fingerprints |
+| `addon/cache.c`, `ban.c` | the verdict cache; bans |
+| `tests/` | the tests, with `lab.py` as the harness |
+
+Issues and pull requests are welcome. Please say which HAProxy version you use
+(`haproxy -vv`), and include the smallest configuration that shows the problem. A
+change in behavior should come with a test.
+
+## License
+
+[GPL version 2](LICENSE) or, at your option, any later version, the same as
+HAProxy, which this is compiled into. No code was taken from nginx-xngin, which
+has another license. Agents are separate programs and can have any license.
+
+This project is not affiliated with HAProxy Technologies or the HAProxy project.

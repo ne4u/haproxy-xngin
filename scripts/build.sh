@@ -3,6 +3,7 @@
 #   scripts/build.sh          -> build/plain/haproxy
 #   scripts/build.sh asan     -> build/asan/haproxy (ASan + UBSan, BUG_ON checks)
 #   scripts/build.sh stock    -> build/stock/haproxy, without patches/
+#   scripts/build.sh one      -> build/one/haproxy, with the first patch only
 #   scripts/build.sh awslc, awslc-asan: like plain and asan, with AWS-LC in place of OpenSSL
 set -eu
 cd "$(dirname "$0")/.."
@@ -15,9 +16,9 @@ TARBALL=build/dl/haproxy-$VERSION.tar.gz
 SRC=build/src/haproxy-$VERSION
 
 case $VARIANT in
-plain|stock|awslc) FLAGS= ;;
+plain|stock|one|awslc) FLAGS= ;;
 asan|awslc-asan)  FLAGS='DEBUG="-DDEBUG_STRICT=2 -DDEBUG_MEMORY_POOLS" ARCH_FLAGS="-g -fsanitize=address,undefined -fno-sanitize=alignment,shift,object-size" OPT_CFLAGS=-O1' ;;
-*)     echo "usage: $0 [plain|asan|stock|awslc|awslc-asan]" >&2; exit 2 ;;
+*)     echo "usage: $0 [plain|asan|stock|one|awslc|awslc-asan]" >&2; exit 2 ;;
 esac
 
 docker image inspect $IMAGE >/dev/null 2>&1 || docker build -q -t $IMAGE .
@@ -60,7 +61,11 @@ esac
 # the tree is made again when the patches changed
 OUT=build/$VARIANT
 PATCHES=
-[ "$VARIANT" = stock ] || PATCHES=$(ls patches/*.patch)
+case $VARIANT in
+stock) ;;
+one)   PATCHES=$(ls patches/0001-*.patch) ;;
+*)     PATCHES=$(ls patches/*.patch) ;;
+esac
 STAMP=$(cat /dev/null $PATCHES | shasum -a 256)
 if [ "$(cat "$OUT/.patches" 2>/dev/null)" != "$STAMP" ]; then
 	rm -rf "$OUT"

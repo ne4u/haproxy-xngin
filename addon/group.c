@@ -161,7 +161,7 @@ static int is_peer(const struct xngin_group *grp, struct xstr name)
 	const char *p = grp->peers, *e;
 
 	while (p && *p) {
-		e = strchrnul(p, '+');
+		e = p + strcspn(p, "+");
 		if ((size_t)(e - p) == name.n && memcmp(p, name.p, name.n) == 0)
 			return 1;
 		p = *e ? e + 1 : e;
@@ -184,7 +184,7 @@ int xngin_group_check(struct xngin_group *grp, char **err)
 		return 0;
 	}
 	for (p = grp->peers; p && *p; p = *e ? e + 1 : e) {
-		e = strchrnul(p, '+');
+		e = p + strcspn(p, "+");
 		snprintf(name, sizeof(name), "%.*s", (int)(e - p), p);
 		if (!proxy_be_by_name(name)) {
 			memprintf(err, "no backend named '%s' for 'peers='", name);

@@ -1,0 +1,32 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [plain, asan, awslc]
+    steps:
+      - uses: actions/checkout@v7
+      # its stub agent, codec and test vectors
+      - name: Fetch nginx-xngin
+        run: |
+          git clone -q https://github.com/ne4u/nginx-xngin.git ../nginx-xngin
+          git -C ../nginx-xngin checkout -q c2c16dd645772604cf13a4f165916300af3894a8
+      - name: Build HAProxy with the filter
+        run: scripts/build.sh ${{ matrix.variant }}
+      - name: Run the tests
+        run: scripts/test.sh ${{ matrix.variant }} tests -n 3
+      - name: Test the parsers alone
+        if: matrix.variant == 'plain'
+        run: scripts/test.sh codec

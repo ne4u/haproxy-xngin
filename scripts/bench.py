@@ -82,7 +82,7 @@ now_us(void)""")
 
 
 def configs(lanes):
-    ha = ["global", " nbthread 2", " chroot /", " maxconn 4000", " stats socket /tmp/b/ha.sock", "defaults", " mode http",
+    ha = ["global", " nbthread 2", *([f" tune.bufsize {OPT.bufsize}"] if OPT.bufsize else []), " chroot /", " maxconn 4000", " stats socket /tmp/b/ha.sock", "defaults", " mode http",
           " timeout connect 5s", " timeout client 30s", " timeout server 30s", " http-reuse always",
           " option http-keep-alive", "backend up", f" server u 127.0.0.1:{UP}", "backend agents", " mode tcp",
           " server a unix@/tmp/b/a.sock"]
@@ -180,7 +180,7 @@ def main():
     nginx = "/work/build/bench/nginx/nginx"
     for name, where, cmd in (("upstream", "upstream", [nginx, "-p", str(T), "-c", str(T / "up.cfg")]),
                              ("agent", "agent", [str(T / "agent"), "-listen", "unix:/tmp/b/a.sock"]),
-                             ("haproxy", "server", ["/work/build/plain/haproxy", "-db", "-f", str(T / "ha.cfg")]),
+                             ("haproxy", "server", [f"/work/build/{OPT.build}/haproxy", "-db", "-f", str(T / "ha.cfg")]),
                              ("nginx", "server", [nginx, "-p", str(T), "-c", str(T / "ng.cfg")])):
         PROCS[name] = subprocess.Popen(["taskset", "-c", CPUS[where], *cmd], stderr=open(T / f"{name}.err", "w"))
         time.sleep(0.5)
@@ -242,6 +242,8 @@ ap.add_argument("--secs", type=int, default=2)
 ap.add_argument("-c", type=int, default=64)
 ap.add_argument("--conns", type=int, default=1, help="nginx's agent connections per worker; HAProxy has one per thread")
 ap.add_argument("--lanes", help="a,b,c")
+ap.add_argument("--build", default="plain", help="which HAProxy, as in scripts/build.sh")
+ap.add_argument("--bufsize", type=int, help="HAProxy's tune.bufsize")
 OPT = ap.parse_args()
 PROCS = {}
 if __name__ == "__main__":
